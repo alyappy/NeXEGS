@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nexas-assets",
+    "crates/nexas-script",
+    "crates/nexas-vm",
+    "crates/nexas-cli",
+    "crates/nexas-mobile",
+]
+default-members = [
+    "crates/nexas-assets",
+    "crates/nexas-script",
+    "crates/nexas-vm",
+    "crates/nexas-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+nexas-assets = { path = "crates/nexas-assets" }
+nexas-script = { path = "crates/nexas-script" }
+nexas-vm = { path = "crates/nexas-vm" }
+
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.7"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg"] }
+ab_glyph = "0.2"
+ttf-parser = "0.25"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pollster = "0.4"
+raw-window-handle = "0.6"
+wgpu = "24"
+winit = "0.30"
+clap = { version = "4", features = ["derive"] }
+lewton = "0.10"
+hound = "3.5"
+cpal = "0.15"
+jni = "0.21"
+android_logger = "0.14"
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

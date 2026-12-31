@@ -1,0 +1,21 @@
+[package]
+name = "nexegs-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nexegs"
+path = "src/main.rs"
+
+[dependencies]
+nexas-assets.workspace = true
+nexas-script.workspace = true
+nexas-vm.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+clap.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+cpal.workspace = true
+image.workspace = true

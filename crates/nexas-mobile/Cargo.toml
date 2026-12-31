@@ -1,0 +1,21 @@
+[package]
+name = "nexegs-mobile"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "nexegs_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nexas-assets.workspace = true
+nexas-script.workspace = true
+nexas-vm.workspace = true
+log.workspace = true
+raw-window-handle.workspace = true
+wgpu.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+android_logger.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "nexas-script"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nexas-assets.workspace = true
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
