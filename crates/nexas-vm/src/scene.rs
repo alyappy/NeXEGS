@@ -24,6 +24,31 @@ pub const OBJATTR_ANIMEENDDELETE: i32 = 0x0001_0000;
 
 pub const NOCHANGEVALUE: i32 = 99999;
 
+/// Scene collections (objects, stands, object groups) are owned per plane in NeXAS, so the same
+/// object id or stand slot may exist on several planes at once (e.g. `Object 1000` on planes 0..4
+/// for comic-panel layouts). Keys pack `(plane_id, id)` into one ordered integer.
+pub type SceneKey = i64;
+
+#[inline]
+pub fn pk(plane_id: i32, id: i32) -> SceneKey {
+    ((plane_id as i64) << 32) | (id as u32 as i64)
+}
+
+#[inline]
+pub fn pk_plane(key: SceneKey) -> i32 {
+    (key >> 32) as i32
+}
+
+/// Video decoder id for a movie object. Plane 0 keeps the raw object id.
+#[inline]
+pub fn video_key(plane_id: i32, id: i32) -> i32 {
+    if plane_id == 0 {
+        id
+    } else {
+        plane_id.wrapping_mul(1_000_000).wrapping_add(id)
+    }
+}
+
 // NeXAS FADE_* enum from Script/script.h
 pub const FADE_NORMAL: i32 = 0;
 pub const FADE_FADE: i32 = 1;
@@ -200,8 +225,10 @@ impl Tween {
     }
 
     /// Queue a sequential motion segment when `task != 0` (used by JUMP_STAND, BOW_STAND, LIME chat, etc.).
+    /// A timed segment to the current target is a hold and must still be queued so later task
+    /// segments start at the right moment (FeelIcon_汗 zoom hold, SetActionPyon landing).
     pub fn enqueue_to(&mut self, target: f32, raw_time: i32) {
-        if (target - self.final_target()).abs() < 0.01 {
+        if (target - self.final_target()).abs() < 0.01 && decode_nexas_time(raw_time).0 <= 0.0 {
             return;
         }
         if self.is_active() {
@@ -333,7 +360,7 @@ impl ShakeAnim {
         self.active = true;
         self.mode = mode;
         self.amplitude = amp as f32;
-        self.cycle_ms = (cycle.max(1) * 16) as f32;
+        self.cycle_ms = (cycle.max(1) * 10) as f32;
         self.duration_ms = dur;
         self.elapsed_ms = 0.0;
         self.offset_x = 0.0;
@@ -356,55 +383,38 @@ impl ShakeAnim {
             return;
         }
         let phase = (self.elapsed_ms / self.cycle_ms.max(8.0)) * std::f32::consts::TAU;
-        let decay = if self.duration_ms > 0.0 {
-            1.0 - (self.elapsed_ms / self.duration_ms) * 0.35
+        let decay = if self.duration_ms > 0.0 && (self.mode & 0x0002_0000) != 0 {
+            // SPEED_DOWN: amplitude decays linearly to zero
+            1.0 - (self.elapsed_ms / self.duration_ms)
+        } else if self.duration_ms > 0.0 && (self.mode & 0x0001_0000) != 0 {
+            // SPEED_UP: amplitude grows linearly
+            self.elapsed_ms / self.duration_ms
         } else {
             1.0
         };
         let a = self.amplitude * decay;
         let s1 = phase.sin();
         let s2 = (phase * 1.618).cos();
-        // Official Script/script.h SHAKE_* bitflags:
+        // Official Script/script.h SHAKE_* bitflags (combinable, e.g. SHAKE_UP|SHAKE_LEFT):
         // 0x001=RANDOM, 0x002=LEFT, 0x004=RIGHT, 0x008=UP, 0x010=DOWN,
         // 0x100=JUMPLEFT, 0x200=JUMPRIGHT, 0x400=JUMPUP, 0x800=JUMPDOWN
-        match self.mode & 0x0FFF {
-            0x002 => {
-                self.offset_x = -s1 * a;
-                self.offset_y = 0.0;
-            }
-            0x004 => {
-                self.offset_x = s1 * a;
-                self.offset_y = 0.0;
-            }
-            0x008 => {
-                self.offset_x = 0.0;
-                self.offset_y = -s1 * a;
-            }
-            0x010 => {
-                self.offset_x = 0.0;
-                self.offset_y = s1 * a;
-            }
-            0x100 => {
-                self.offset_x = -s1.abs() * a;
-                self.offset_y = 0.0;
-            }
-            0x200 => {
-                self.offset_x = s1.abs() * a;
-                self.offset_y = 0.0;
-            }
-            0x400 => {
-                self.offset_x = 0.0;
-                self.offset_y = -s1.abs() * a;
-            }
-            0x800 => {
-                self.offset_x = 0.0;
-                self.offset_y = s1.abs() * a;
-            }
-            _ => {
-                self.offset_x = s1 * a;
-                self.offset_y = s2 * a;
-            }
+        let flags = self.mode & 0x0FFF;
+        if flags == 0 || (flags & 0x001) != 0 {
+            self.offset_x = s1 * a;
+            self.offset_y = s2 * a;
+            return;
         }
+        let (mut ox, mut oy) = (0.0f32, 0.0f32);
+        if (flags & 0x002) != 0 { ox -= s1; }
+        if (flags & 0x004) != 0 { ox += s1; }
+        if (flags & 0x008) != 0 { oy -= s1; }
+        if (flags & 0x010) != 0 { oy += s1; }
+        if (flags & 0x100) != 0 { ox -= s1.abs(); }
+        if (flags & 0x200) != 0 { ox += s1.abs(); }
+        if (flags & 0x400) != 0 { oy -= s1.abs(); }
+        if (flags & 0x800) != 0 { oy += s1.abs(); }
+        self.offset_x = ox * a;
+        self.offset_y = oy * a;
     }
 }
 
@@ -539,6 +549,11 @@ pub struct PlaneState {
     pub move_y: Tween,
     pub plane_x: Tween,
     pub plane_y: Tween,
+    /// Per-plane camera scroll (`Scroll`, `GetScrollX/Y`, `WaitScroll` act on the current plane).
+    #[serde(default)]
+    pub scroll_x: Tween,
+    #[serde(default)]
+    pub scroll_y: Tween,
     pub zoom_x: Tween,
     pub zoom_y: Tween,
     pub zoom_cx: f32,
@@ -577,6 +592,8 @@ impl Default for PlaneState {
             move_y: Tween::constant(0.0),
             plane_x: Tween::constant(0.0),
             plane_y: Tween::constant(0.0),
+            scroll_x: Tween::constant(0.0),
+            scroll_y: Tween::constant(0.0),
             zoom_x: Tween::constant(100.0),
             zoom_y: Tween::constant(100.0),
             zoom_cx: 960.0,
@@ -588,6 +605,94 @@ impl Default for PlaneState {
             need_capture_screen: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AsyncTaskStep {
+    Move {
+        time: i32,
+        x: i32,
+        rel_x: bool,
+        y: i32,
+        rel_y: bool,
+    },
+    MoveAdd {
+        time: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Zoom {
+        time: i32,
+        zx: i32,
+        rel_zx: bool,
+        zy: i32,
+        rel_zy: bool,
+    },
+    Rotate {
+        time: i32,
+        angle: i32,
+    },
+    Turn {
+        time: i32,
+        rx: i32,
+        ry: i32,
+    },
+    Shake {
+        time: i32,
+        mode: i32,
+        amp: i32,
+        period: i32,
+    },
+    Fade {
+        time: i32,
+        ftype: i32,
+        rel_ft: bool,
+        fval: i32,
+        rel_fv: bool,
+    },
+    Hide {
+        hidden: bool,
+    },
+    Anime {
+        time: i32,
+        anim_no: i32,
+        pat_no: i32,
+    },
+    SEPlay {
+        file: String,
+        wait_time: i32,
+    },
+    Sleep {
+        time: i32,
+    },
+    SleepRandom {
+        min_time: i32,
+        max_time: i32,
+    },
+    Jump {
+        target_idx: usize,
+        max_loops: i32,
+    },
+    Stop,
+    Delete,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AsyncTaskTrack {
+    pub running: bool,
+    pub finished: bool,
+    pub pc: usize,
+    pub timer_ms: f32,
+    pub steps: Vec<AsyncTaskStep>,
+    #[serde(default)]
+    pub jump_counts: BTreeMap<usize, i32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProduceHudState {
+    pub visible: bool,
+    pub love: i32,
+    pub follow: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -636,6 +741,8 @@ pub struct StandState {
     pub shake: ShakeAnim,
     pub elapsed_ms: f32,
     pub delete_on_fade_end: bool,
+    #[serde(default)]
+    pub async_tasks: BTreeMap<i32, AsyncTaskTrack>,
 }
 
 impl Default for StandState {
@@ -675,6 +782,7 @@ impl Default for StandState {
             shake: ShakeAnim::default(),
             elapsed_ms: 0.0,
             delete_on_fade_end: false,
+            async_tasks: BTreeMap::new(),
         }
     }
 }
@@ -791,6 +899,8 @@ pub struct SceneObject {
     pub button_pixel_hit: bool,
     pub button_name: String,
     pub disable_se_mask: u32,
+    #[serde(default)]
+    pub async_tasks: BTreeMap<i32, AsyncTaskTrack>,
 }
 
 impl SceneObject {
@@ -837,8 +947,8 @@ impl SceneObject {
             shake: ShakeAnim::default(),
             mirror_x: false,
             mirror_y: false,
-            tile_x: 1,
-            tile_y: 1,
+            tile_x: 0,
+            tile_y: 0,
             clip_rect: None,
             clip_relative: false,
             is_button: false,
@@ -846,6 +956,7 @@ impl SceneObject {
             button_pixel_hit: false,
             button_name: String::new(),
             disable_se_mask: 0,
+            async_tasks: BTreeMap::new(),
         }
     }
 
@@ -1115,8 +1226,6 @@ pub struct ScreenEffects {
     pub mono: bool,
     pub negative: bool,
     pub shake: ShakeAnim,
-    pub scroll_x: Tween,
-    pub scroll_y: Tween,
     pub zoom_x: Tween,
     pub zoom_y: Tween,
     pub zoom_cx: Tween,
@@ -1145,8 +1254,6 @@ impl Default for ScreenEffects {
             mono: false,
             negative: false,
             shake: ShakeAnim::default(),
-            scroll_x: Tween::constant(0.0),
-            scroll_y: Tween::constant(0.0),
             zoom_x: Tween::constant(100.0),
             zoom_y: Tween::constant(100.0),
             zoom_cx: Tween::constant(960.0),
@@ -1214,6 +1321,7 @@ pub struct MessageState {
     pub revealed_chars: f32,
     pub pause_timer_ms: f32,
     pub mid_wait_click: bool,
+    pub mid_wait_is_page: bool,
     pub next_event_token_idx: usize,
     pub instant_reveal_active: bool,
     pub is_already_read: bool,
@@ -1282,15 +1390,21 @@ pub enum OverlayState {
         from_extra: bool,
     },
     PlayerNameMenu { active_field: usize, seiza_open: bool },
+    ProduceMenu {
+        produce_id: usize,
+        selected_item: usize,
+        selected_touch: usize,
+        picking_touch: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneSnapshot {
     pub cur_plane: i32,
     pub planes: BTreeMap<i32, PlaneState>,
-    pub stands: BTreeMap<i32, StandState>,
-    pub objects: BTreeMap<i32, SceneObject>,
-    pub object_groups: BTreeMap<i32, ObjectGroup>,
+    pub stands: BTreeMap<SceneKey, StandState>,
+    pub objects: BTreeMap<SceneKey, SceneObject>,
+    pub object_groups: BTreeMap<SceneKey, ObjectGroup>,
     pub effects: ScreenEffects,
     pub screen_blank_black: bool,
     pub screen_blank_white: bool,
@@ -1341,8 +1455,12 @@ mod tests {
         t.enqueue_to(400.0, 10); // 100ms move to 400
         assert_eq!(t.final_target(), 400.0);
         // No-op segment to same target must NOT extend queue
-        t.enqueue_to(400.0, 10);
+        t.enqueue_to(400.0, 0);
         assert!(t.queue.is_empty());
+        // A timed segment to the same target is a hold and must be queued
+        t.enqueue_to(400.0, 10);
+        assert_eq!(t.queue.len(), 1);
+        t.queue.clear();
         // Chained scroll to 300 must queue and immediately update final_target
         t.enqueue_to(300.0, 10);
         assert_eq!(t.queue.len(), 1);
@@ -1399,5 +1517,26 @@ mod tests {
         assert!((tr.progress() - 0.75).abs() < 1e-4);
         // Default effect_speed is 0.5 (1.0x PC transition timing).
         assert!((crate::save::UserConfig::default().effect_speed - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_shake_anim_cycle_unit_damping_and_bitflags() {
+        // 1. SetActionPyon: time=30 (300ms), cycle=60 (600ms -> half-sine over 300ms),
+        //    mode = SHAKE_UP (0x008) | SPEED_DOWN (0x20000), amp = 40.
+        let mut sh = ShakeAnim::default();
+        sh.start(30, 0x0002_0008, 40, 60);
+        assert!((sh.cycle_ms - 600.0).abs() < 0.01);
+        sh.tick(150.0); // midpoint: sin(pi/2)=1, SPEED_DOWN decay=0.5 -> oy = -20
+        assert!(sh.active);
+        assert!(sh.offset_x.abs() < 0.01);
+        assert!((sh.offset_y - (-20.0)).abs() < 0.2, "got oy={}", sh.offset_y);
+        sh.tick(150.0); // completes at 300ms
+        assert!(!sh.active);
+
+        // 2. FeelIcon_怒り: combined SHAKE_UP | SHAKE_LEFT (0x00A), infinite duration (time=0)
+        sh.start(0, 0x00A, 10, 40);
+        sh.tick(100.0); // quarter cycle (400ms / 4): sin(pi/2)=1 -> ox=-10, oy=-10
+        assert!((sh.offset_x - (-10.0)).abs() < 0.1, "got ox={}", sh.offset_x);
+        assert!((sh.offset_y - (-10.0)).abs() < 0.1, "got oy={}", sh.offset_y);
     }
 }

@@ -61,11 +61,16 @@ pub struct UserConfig {
     pub gamepad_cmds: Vec<i32>,
     #[serde(default)]
     pub keyboard_cmds: Vec<i32>,
+    #[serde(default = "default_lang_jp")]
+    pub ui_language: i32,
+    #[serde(default = "default_lang_jp")]
+    pub script_language: i32,
 }
 
 fn default_true() -> bool { true }
 fn default_one() -> f32 { 1.0 }
 fn default_half() -> f32 { 0.5 }
+fn default_lang_jp() -> i32 { 1 }
 
 impl Default for UserConfig {
     fn default() -> Self {
@@ -98,6 +103,8 @@ impl Default for UserConfig {
             touch_cmds: Vec::new(),
             gamepad_cmds: Vec::new(),
             keyboard_cmds: Vec::new(),
+            ui_language: 1,
+            script_language: 1,
         }
     }
 }

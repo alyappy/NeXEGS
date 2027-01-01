@@ -8,6 +8,39 @@ use crate::encoding::{strip_extension, strip_path, to_lower_ascii, TextEncoding}
 use crate::error::Result;
 use crate::pac::PacArchive;
 
+/// Native NeXAS `ScriptLanguageType` constants (`Script/script.h`).
+pub const LANGUAGE_NONE: i32 = 0;
+pub const LANGUAGE_JP: i32 = 1;
+pub const LANGUAGE_EN: i32 = 2;
+pub const LANGUAGE_CN_CN: i32 = 3;
+pub const LANGUAGE_CN_TW: i32 = 4;
+
+/// Official fallback pack mount order from `Config/packlist.txt`.
+const DEFAULT_PACK_ORDER: &[&str] = &[
+    "Update8",
+    "Update7",
+    "Update6",
+    "Update5",
+    "Update4",
+    "Update3",
+    "Update2",
+    "Update",
+    "Config",
+    "System",
+    "Script",
+    "Voice",
+    "Stand",
+    "Face",
+    "Thumbnail",
+    "Bgm",
+    "Visual",
+    "Se",
+    "Movie",
+];
+
+/// Additional legacy archive names used by 2005–2012 NeXAS titles before `PackList.dat` existed.
+const LEGACY_EXTRA_PACKS: &[&str] = &["Grp", "Data", "Rule"];
+
 #[derive(Debug, Clone)]
 pub struct NamedBytes {
     pub resolved_name: String,
@@ -49,9 +82,9 @@ impl MovieLocator {
         match self {
             Self::LooseFile { path, .. } => fs::metadata(path).map(|m| m.len()).unwrap_or(0),
             Self::PacSlice { len, .. } => *len,
-            Self::PacCompressed { archive, entry_idx, .. } => {
-                archive.entries[*entry_idx].orig_size as u64
-            }
+            Self::PacCompressed {
+                archive, entry_idx, ..
+            } => archive.entries[*entry_idx].orig_size as u64,
         }
     }
 }
@@ -70,7 +103,6 @@ pub struct GameFolderInfo {
     pub screen_height: i32,
     pub is_utf8: bool,
     pub detected_encoding: TextEncoding,
-    pub script_packs: Vec<String>,
     pub pac_count: usize,
     pub total_entries: usize,
 }
@@ -79,26 +111,78 @@ pub struct NexasVfs {
     root_dir: PathBuf,
     root_name: String,
     requested_encoding: TextEncoding,
-    preferred_script_pack: Option<String>,
+    ui_language: i32,
+    exe_files: Vec<PathBuf>,
     archives: Vec<Arc<PacArchive>>,
     index: HashMap<String, VfsLocation>,
     orig_names: HashMap<String, String>,
-    available_script_packs: Vec<String>,
     pub uses_u8_format: bool,
 }
 
-fn is_ignored_dir(lower: &str) -> bool {
+fn is_non_game_exe(stem_low: &str) -> bool {
     matches!(
-        lower,
-        "directx" | "manual" | "savedata" | "save" | "screenshot" | "screenshots" | "マニュアル"
+        stem_low,
+        "unins000"
+            | "uninstall"
+            | "uninstaller"
+            | "setup"
+            | "autoupdate"
+            | "filecheck"
+            | "filechk"
+            | "startuptool"
+            | "launcher"
+            | "dxsetup"
+            | "vcredist_x86"
+            | "vcredist_x64"
+            | "unitycrashhandler32"
+            | "unitycrashhandler64"
     )
 }
 
+fn is_standard_non_config_pack(stem_low: &str) -> bool {
+    stem_low.starts_with("update")
+        || matches!(
+            stem_low,
+            "config"
+                | "system"
+                | "script"
+                | "voice"
+                | "stand"
+                | "face"
+                | "thumbnail"
+                | "bgm"
+                | "visual"
+                | "se"
+                | "movie"
+                | "language"
+                | "grp"
+                | "data"
+                | "rule"
+                | "steam"
+        )
+        || stem_low.ends_with("-en")
+        || stem_low.ends_with("-cn")
+        || stem_low.ends_with("-tw")
+}
+
+fn lang_pack_suffixes(ui_language: i32) -> &'static [&'static str] {
+    match ui_language {
+        LANGUAGE_EN => &["-en"],
+        LANGUAGE_CN_CN => &["-cn", "-chs", "-sc"],
+        LANGUAGE_CN_TW => &["-tw", "-cht", "-tc"],
+        _ => &[],
+    }
+}
+
 impl NexasVfs {
-    pub fn open<P: AsRef<Path>>(
+    pub fn open<P: AsRef<Path>>(root: P, requested_encoding: TextEncoding) -> Result<Self> {
+        Self::open_with_language(root, requested_encoding, LANGUAGE_JP)
+    }
+
+    pub fn open_with_language<P: AsRef<Path>>(
         root: P,
         requested_encoding: TextEncoding,
-        preferred_script_pack: Option<&str>,
+        ui_language: i32,
     ) -> Result<Self> {
         let root_dir = root.as_ref().to_path_buf();
         let root_name = root_dir
@@ -110,13 +194,15 @@ impl NexasVfs {
             root_dir,
             root_name,
             requested_encoding,
-            preferred_script_pack: preferred_script_pack
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| to_lower_ascii(strip_path(s))),
+            ui_language: if ui_language <= 0 {
+                LANGUAGE_JP
+            } else {
+                ui_language
+            },
+            exe_files: Vec::new(),
             archives: Vec::new(),
             index: HashMap::new(),
             orig_names: HashMap::new(),
-            available_script_packs: Vec::new(),
             uses_u8_format: false,
         };
 
@@ -136,8 +222,12 @@ impl NexasVfs {
         self.requested_encoding
     }
 
-    pub fn available_script_packs(&self) -> &[String] {
-        &self.available_script_packs
+    pub fn ui_language(&self) -> i32 {
+        self.ui_language
+    }
+
+    pub fn exe_files(&self) -> &[PathBuf] {
+        &self.exe_files
     }
 
     pub fn pac_count(&self) -> usize {
@@ -155,152 +245,201 @@ impl NexasVfs {
         }
         if !self.index.contains_key(&key) {
             self.index.insert(key.clone(), loc);
-            self.orig_names.insert(key, strip_path(&orig_name).to_owned());
+            self.orig_names
+                .insert(key, strip_path(&orig_name).to_owned());
+        }
+    }
+
+    fn mount_pack_dir(&mut self, dir: &Path, depth: usize) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            let low = to_lower_ascii(&fname);
+            if path.is_dir() {
+                if depth < 2 {
+                    self.mount_pack_dir(&path, depth + 1);
+                }
+            } else if path.is_file()
+                && !low.ends_with(".exe")
+                && !low.ends_with(".dll")
+                && !low.ends_with(".pac")
+                && !low.ends_with(".lnk")
+                && !low.ends_with(".pdb")
+            {
+                self.insert_if_absent(fname, VfsLocation::Loose(path));
+            }
+        }
+    }
+
+    fn mount_pac_file(&mut self, path: &Path, mounted_pacs: &mut HashSet<PathBuf>) {
+        let key_path = path.to_path_buf();
+        if !mounted_pacs.insert(key_path) {
+            return;
+        }
+        match PacArchive::open(path, self.requested_encoding) {
+            Ok(arc) => {
+                let arc_idx = self.archives.len();
+                let arc = Arc::new(arc);
+                for (ei, entry) in arc.entries.iter().enumerate() {
+                    self.insert_if_absent(
+                        entry.name.clone(),
+                        VfsLocation::Pac {
+                            archive_idx: arc_idx,
+                            entry_idx: ei,
+                        },
+                    );
+                }
+                self.archives.push(arc);
+            }
+            Err(e) => {
+                log::warn!("Skipping PAC {}: {e}", path.display());
+            }
         }
     }
 
     fn scan_directory(&mut self) -> Result<()> {
         let mut root_pacs: HashMap<String, PathBuf> = HashMap::new();
-        let mut loose_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut root_dirs: HashMap<String, PathBuf> = HashMap::new();
+        let mut root_loose_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut exe_stems: Vec<String> = Vec::new();
 
-        self.collect_dir(&self.root_dir.clone(), 0, &mut root_pacs, &mut loose_files);
-
-        // Identify all Script*.pac variants for multi-language patch switching
-        let mut spacks: Vec<String> = root_pacs
-            .values()
-            .filter_map(|p| {
-                let name = p.file_name()?.to_string_lossy().into_owned();
-                let low = to_lower_ascii(&name);
-                if low.starts_with("script") && low.ends_with(".pac") {
-                    Some(name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        spacks.sort();
-        self.available_script_packs = spacks;
-
-        // 1. Loose files have highest priority (override PAC archives, matching native NeXAS)
-        for (name, path) in loose_files {
-            self.insert_if_absent(name, VfsLocation::Loose(path));
-        }
-
-        // 2. Discover PackList.dat / PackList.datu8 priority order (bootstrap from Config.pac / Update*.pac first.)
-        let pack_order = self.discover_pack_order(&root_pacs);
-
-        // Build final ordered archive list:
-        //   preferred_script_pack (if requested) -> PackList order -> remaining PACs (Update* first)
-        let mut ordered_keys: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        if let Some(pref) = &self.preferred_script_pack {
-            let pref_pac = if pref.ends_with(".pac") {
-                pref.clone()
-            } else {
-                format!("{pref}.pac")
-            };
-            if root_pacs.contains_key(&pref_pac) && seen.insert(pref_pac.clone()) {
-                ordered_keys.push(pref_pac);
-            }
-        }
-
-        for p in pack_order {
-            let low = to_lower_ascii(&p);
-            let pac_key = if low.ends_with(".pac") {
-                low
-            } else {
-                format!("{low}.pac")
-            };
-            if root_pacs.contains_key(&pac_key) && seen.insert(pac_key.clone()) {
-                ordered_keys.push(pac_key);
-            }
-        }
-
-        // Add any remaining PACs (putting Update* archives before normal ones, higher numbers first)
-        let mut remaining: Vec<String> = root_pacs
-            .keys()
-            .filter(|k| !seen.contains(*k))
-            .cloned()
-            .collect();
-        remaining.sort_by(|a, b| {
-            let au = a.starts_with("update");
-            let bu = b.starts_with("update");
-            match (au, bu) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                (true, true) => b.cmp(a), // Update8 > Update3 > Update2 > Update
-                (false, false) => a.cmp(b),
-            }
-        });
-        for k in remaining {
-            if seen.insert(k.clone()) {
-                ordered_keys.push(k);
-            }
-        }
-
-        // 3. Open archives in strict priority order and index entries
-        for key in ordered_keys {
-            if let Some(path) = root_pacs.get(&key) {
-                match PacArchive::open(path, self.requested_encoding) {
-                    Ok(arc) => {
-                        let arc_idx = self.archives.len();
-                        let arc = Arc::new(arc);
-                        for (ei, entry) in arc.entries.iter().enumerate() {
-                            self.insert_if_absent(
-                                entry.name.clone(),
-                                VfsLocation::Pac {
-                                    archive_idx: arc_idx,
-                                    entry_idx: ei,
-                                },
-                            );
+        if let Ok(rd) = fs::read_dir(&self.root_dir) {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                let low = to_lower_ascii(&fname);
+                if path.is_dir() {
+                    root_dirs.insert(low, path);
+                } else if path.is_file() {
+                    if low.ends_with(".pac") {
+                        root_pacs.insert(low, path);
+                    } else if low.ends_with(".exe") {
+                        let stem = to_lower_ascii(strip_extension(&fname));
+                        if !stem.is_empty() && !is_non_game_exe(&stem) {
+                            exe_stems.push(stem);
+                            self.exe_files.push(path);
                         }
-                        self.archives.push(arc);
-                    }
-                    Err(e) => {
-                        log::warn!("Skipping PAC {}: {e}", path.display());
+                    } else if low.ends_with(".log") {
+                        // Some unpacked development dumps store the unpacked PE image next to the
+                        // DRM-wrapped .exe with a .log extension; peek 2 bytes for MZ magic.
+                        let mut mz = [0u8; 2];
+                        if fs::File::open(&path)
+                            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut mz))
+                            .is_ok()
+                            && &mz == b"MZ"
+                        {
+                            self.exe_files.push(path);
+                        }
+                    } else if !low.ends_with(".dll")
+                        && !low.ends_with(".lnk")
+                        && !low.ends_with(".pdb")
+                    {
+                        root_loose_files.push((fname, path));
                     }
                 }
             }
+        }
+
+        // Discover PackList.dat / PackList.datu8 priority order strictly per Config/packlist.txt.
+        let discovered_order =
+            self.discover_pack_order(&root_dirs, &root_pacs, &exe_stems, &root_loose_files);
+        let has_explicit_packlist = !discovered_order.is_empty();
+        let pack_order: Vec<String> = if has_explicit_packlist {
+            discovered_order
+        } else {
+            let mut fallback: Vec<String> =
+                DEFAULT_PACK_ORDER.iter().map(|s| (*s).to_owned()).collect();
+            for &legacy in LEGACY_EXTRA_PACKS {
+                let low = to_lower_ascii(legacy);
+                if root_dirs.contains_key(&low) || root_pacs.contains_key(&format!("{low}.pac")) {
+                    fallback.push(legacy.to_owned());
+                }
+            }
+            fallback
+        };
+
+        let mut mounted_pacs: HashSet<PathBuf> = HashSet::new();
+        let mut mounted_dirs: HashSet<String> = HashSet::new();
+        let suffixes = lang_pack_suffixes(self.ui_language);
+
+        // Mount ONLY packs declared in PackList in exact row priority order.
+        // For each pack row: optional <Pack>-<lang> overlay -> <Pack>/ folder -> <Pack>.pac archive.
+        for pack_raw in &pack_order {
+            let base = to_lower_ascii(strip_extension(pack_raw.trim()));
+            if base.is_empty() {
+                continue;
+            }
+
+            // 1. Official multi-language pack overlay (<Pack>-en, <Pack>-cn, <Pack>-tw) when active
+            for sfx in suffixes {
+                let lang_key = format!("{base}{sfx}");
+                if let Some(dpath) = root_dirs.get(&lang_key) {
+                    if mounted_dirs.insert(lang_key.clone()) {
+                        self.mount_pack_dir(dpath, 0);
+                    }
+                }
+                if let Some(ppath) = root_pacs.get(&format!("{lang_key}.pac")) {
+                    self.mount_pac_file(ppath, &mut mounted_pacs);
+                }
+            }
+
+            // 2. Official loose pack directory (<GameDir>/<Pack>/)
+            if let Some(dpath) = root_dirs.get(&base) {
+                if mounted_dirs.insert(base.clone()) {
+                    self.mount_pack_dir(dpath, 0);
+                }
+            }
+
+            // 3. Config/packlist.txt rule: "Config" switches to <ExeName>.pac when present
+            if base == "config" {
+                for stem in &exe_stems {
+                    if !is_standard_non_config_pack(stem) {
+                        if let Some(ppath) = root_pacs.get(&format!("{stem}.pac")) {
+                            self.mount_pac_file(ppath, &mut mounted_pacs);
+                        }
+                    }
+                }
+            }
+
+            // 4. Official pack archive (<GameDir>/<Pack>.pac)
+            if let Some(ppath) = root_pacs.get(&format!("{base}.pac")) {
+                self.mount_pac_file(ppath, &mut mounted_pacs);
+            }
+        }
+
+        // Mount official Language/ directory and Language.pac for .lngt string tables (2022+ NeXAS).
+        if let Some(ldir) = root_dirs.get("language") {
+            if mounted_dirs.insert("language".into()) {
+                self.mount_pack_dir(ldir, 0);
+            }
+        }
+        if let Some(lpac) = root_pacs.get("language.pac") {
+            self.mount_pac_file(lpac, &mut mounted_pacs);
+        }
+
+        // Depth-0 loose files directly in <GameDir> (supports flat unpacked test directories
+        // without indexing unlisted backup subfolders like scriptj/, Configj/, or romfs/).
+        for (fname, path) in root_loose_files {
+            self.insert_if_absent(fname, VfsLocation::Loose(path));
         }
 
         Ok(())
     }
 
-    fn collect_dir(
+    fn discover_pack_order(
         &self,
-        dir: &Path,
-        depth: usize,
-        root_pacs: &mut HashMap<String, PathBuf>,
-        loose_files: &mut Vec<(String, PathBuf)>,
-    ) {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            let low = to_lower_ascii(&fname);
-            if path.is_dir() {
-                if depth < 2 && !is_ignored_dir(&low) {
-                    self.collect_dir(&path, depth + 1, root_pacs, loose_files);
-                }
-            } else if path.is_file() {
-                if depth == 0 && low.ends_with(".pac") {
-                    root_pacs.insert(low, path);
-                } else if !low.ends_with(".exe")
-                    && !low.ends_with(".dll")
-                    && !low.ends_with(".pac")
-                    && !low.ends_with(".lnk")
-                {
-                    loose_files.push((fname, path));
-                }
-            }
-        }
-    }
-
-    fn discover_pack_order(&self, root_pacs: &HashMap<String, PathBuf>) -> Vec<String> {
-        // First check loose PackList.datu8 / PackList.dat, then Config.pac / Update*.pac
+        root_dirs: &HashMap<String, PathBuf>,
+        root_pacs: &HashMap<String, PathBuf>,
+        exe_stems: &[String],
+        root_loose_files: &[(String, PathBuf)],
+    ) -> Vec<String> {
         let try_parse = |bytes: &[u8], is_u8: bool| -> Option<Vec<String>> {
             let tab = DatTable::parse(bytes, is_u8, self.requested_encoding).ok()?;
             let mut out = Vec::new();
@@ -317,43 +456,97 @@ impl NexasVfs {
             }
         };
 
-        for cand in ["packlist.datu8", "packlist.dat"] {
-            if let Some(VfsLocation::Loose(p)) = self.index.get(cand) {
-                if let Ok(bytes) = fs::read(p) {
-                    if let Some(list) = try_parse(&bytes, cand.ends_with(".datu8")) {
+        let check_dir_for_packlist = |dir: &Path| -> Option<Vec<String>> {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return None;
+            };
+            let mut found_u8 = None;
+            let mut found_dat = None;
+            for ent in rd.flatten() {
+                let low = to_lower_ascii(&ent.file_name().to_string_lossy());
+                if low == "packlist.datu8" {
+                    found_u8 = Some(ent.path());
+                } else if low == "packlist.dat" {
+                    found_dat = Some(ent.path());
+                }
+            }
+            if let Some(p) = found_u8 {
+                if let Ok(b) = fs::read(p) {
+                    if let Some(list) = try_parse(&b, true) {
+                        return Some(list);
+                    }
+                }
+            }
+            if let Some(p) = found_dat {
+                if let Ok(b) = fs::read(p) {
+                    if let Some(list) = try_parse(&b, false) {
+                        return Some(list);
+                    }
+                }
+            }
+            None
+        };
+
+        let check_pac_for_packlist = |pac_path: &Path| -> Option<Vec<String>> {
+            let arc = PacArchive::open(pac_path, self.requested_encoding).ok()?;
+            for target in ["packlist.datu8", "packlist.dat"] {
+                if let Some(ent) = arc.entries.iter().find(|e| e.lower_name == target) {
+                    if let Ok(bytes) = arc.read_entry(ent) {
+                        if let Some(list) = try_parse(&bytes, target.ends_with(".datu8")) {
+                            return Some(list);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Update8 .. Update (loose folder then .pac, highest update number first)
+        for upd in [
+            "update8", "update7", "update6", "update5", "update4", "update3", "update2", "update",
+        ] {
+            if let Some(d) = root_dirs.get(upd) {
+                if let Some(list) = check_dir_for_packlist(d) {
+                    return list;
+                }
+            }
+            if let Some(p) = root_pacs.get(&format!("{upd}.pac")) {
+                if let Some(list) = check_pac_for_packlist(p) {
+                    return list;
+                }
+            }
+        }
+
+        // 2. Config/ loose folder, <ExeStem>.pac alias, and Config.pac
+        if let Some(d) = root_dirs.get("config") {
+            if let Some(list) = check_dir_for_packlist(d) {
+                return list;
+            }
+        }
+        for stem in exe_stems {
+            if !is_standard_non_config_pack(stem) {
+                if let Some(p) = root_pacs.get(&format!("{stem}.pac")) {
+                    if let Some(list) = check_pac_for_packlist(p) {
                         return list;
                     }
                 }
             }
         }
-
-        // Check Update*.pac (highest first) then Config.pac
-        let mut bootstrap: Vec<(&String, &PathBuf)> = root_pacs
-            .iter()
-            .filter(|(k, _)| k.starts_with("update") || *k == "config.pac")
-            .collect();
-        bootstrap.sort_by(|(a, _), (b, _)| {
-            let au = a.starts_with("update");
-            let bu = b.starts_with("update");
-            match (au, bu) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                (true, true) => b.cmp(a),
-                (false, false) => a.cmp(b),
+        if let Some(p) = root_pacs.get("config.pac") {
+            if let Some(list) = check_pac_for_packlist(p) {
+                return list;
             }
-        });
+        }
 
-        for (_, p) in bootstrap {
-            if let Ok(arc) = PacArchive::open(p, self.requested_encoding) {
-                for entry in &arc.entries {
-                    if entry.lower_name == "packlist.datu8" || entry.lower_name == "packlist.dat" {
-                        if let Ok(bytes) = arc.read_entry(entry) {
-                            if let Some(list) =
-                                try_parse(&bytes, entry.lower_name.ends_with(".datu8"))
-                            {
-                                return list;
-                            }
-                        }
+        // 3. Direct depth-0 PackList.datu8 / PackList.dat
+        for target in ["packlist.datu8", "packlist.dat"] {
+            if let Some((_, p)) = root_loose_files
+                .iter()
+                .find(|(n, _)| to_lower_ascii(n) == target)
+            {
+                if let Ok(b) = fs::read(p) {
+                    if let Some(list) = try_parse(&b, target.ends_with(".datu8")) {
+                        return list;
                     }
                 }
             }
@@ -444,7 +637,7 @@ impl NexasVfs {
         self.read_with_exts(name, &[".fil", ".png", ".bmp"])
     }
 
-    /// Resolve a movie asset by name (loose file in root/Movie/ or entry inside Movie.pac / any PAC)
+    /// Resolve a movie asset by name (loose file in Movie/ or entry inside Movie.pac / any mounted PAC)
     /// without eagerly reading or decompressing 100+ MB files on the caller's thread.
     pub fn locate_movie(&self, name: &str) -> Option<MovieLocator> {
         let trimmed = strip_path(name.trim());

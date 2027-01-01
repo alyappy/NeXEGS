@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use nexas_assets::{strip_extension, GameDatabase, NexasVfs};
 
 use crate::func_id::FuncId;
+use crate::pe_analyzer::PeAnalysis;
 use crate::script::{NexasScript, ScriptModule};
 
 #[derive(Debug, Default, Clone)]
@@ -166,6 +167,8 @@ pub struct FuncMapper {
     raw_to_canonical: Vec<FuncId>,
     calibrated: bool,
     pub profile_name: String,
+    pub vm_opcode_count: usize,
+    pub pe_analysis: Option<PeAnalysis>,
 }
 
 impl Default for FuncMapper {
@@ -174,6 +177,8 @@ impl Default for FuncMapper {
             raw_to_canonical: Vec::new(),
             calibrated: false,
             profile_name: "Uncalibrated".into(),
+            vm_opcode_count: 74,
+            pe_analysis: None,
         }
     }
 }
@@ -213,9 +218,12 @@ impl FuncMapper {
         let raw_extra_mode = ev_bank1[7];
         let raw_load_script = ev_bank1[8];
 
+        let pe = PeAnalysis::analyze_vfs(vfs);
+        let pe_builtin_count = pe.as_ref().and_then(|p| p.builtin_count).unwrap_or(0);
+
         // Scan every script in VFS to collect call-site signatures (argc, string arg mask, return type)
         let mut sigs: HashMap<i32, CallSig> = HashMap::with_capacity(650);
-        let mut max_raw_id = raw_se_stop + 64;
+        let mut max_raw_id = (raw_se_stop + 64).max(pe_builtin_count as i32);
         for sname in vfs.list_all_scripts() {
             if let Some(nb) = vfs.read_script(&sname) {
                 NexasScript::scan_all_code_blocks(&nb.data, |code| {
@@ -901,6 +909,40 @@ impl FuncMapper {
             |cs| cs.has_argc(8) && cs.str_mask == 0,
             raw_set_object - 4,
         );
+        let raw_async_stand = raw_get_stand_no + 15;
+        let async_stand_span = raw_show_face - raw_async_stand;
+        if async_stand_span >= 16 {
+            bind(&mut map, raw_async_stand, FuncId::ClearAsyncStand);
+            let s_off = if async_stand_span >= 17 {
+                bind(&mut map, raw_async_stand + 1, FuncId::ClearTaskAsyncStand);
+                2
+            } else {
+                1
+            };
+            let stand_tasks = [
+                FuncId::StartAsyncStand,
+                FuncId::EndAsyncStand,
+                FuncId::MoveTaskAsyncStand,
+                FuncId::MoveAddTaskAsyncStand,
+                FuncId::ZoomTaskAsyncStand,
+                FuncId::RotateTaskAsyncStand,
+                FuncId::TurnTaskAsyncStand,
+                FuncId::ShakeTaskAsyncStand,
+                FuncId::FadeTaskAsyncStand,
+                FuncId::SleepTaskAsyncStand,
+                FuncId::SleepRandomTaskAsyncStand,
+                FuncId::JumpTaskAsyncStand,
+                FuncId::StopTaskAsyncStand,
+                FuncId::DelTaskAsyncStand,
+                FuncId::WaitEndAsyncStand,
+            ];
+            for (i, &fid) in stand_tasks.iter().enumerate() {
+                let id = raw_async_stand + s_off + i as i32;
+                if id < raw_show_face {
+                    bind(&mut map, id, fid);
+                }
+            }
+        }
         bind(&mut map, raw_show_face, FuncId::ShowFace);
         if raw_show_face + 1 < raw_set_object {
             bind(&mut map, raw_show_face + 1, FuncId::HideFace);
@@ -960,6 +1002,9 @@ impl FuncMapper {
             raw_move_object + 8,
         );
         let raw_zoom_object = raw_rotate_object - 2;
+        if raw_zoom_object - raw_move_object >= 6 {
+            bind(&mut map, raw_move_object + 2, FuncId::MoveAddExObject);
+        }
         if raw_zoom_object - 1 > raw_move_object + 1 {
             bind(&mut map, raw_zoom_object - 1, FuncId::ViewObject);
         }
@@ -1027,13 +1072,23 @@ impl FuncMapper {
         // - Legacy (Ai Kiss, Aonatsu, span = 9): FadeObject(+0), BlinkObject(+1), MosaicObject(+2), ClipObject(+3)...
         // - Mid (Seifuku, span = 17): FadeObject(+0), FadeFilter(+1), Blink(+2), Mosaic(+3), Clip(+4)...
         // - Modern (Seifuku2.5/Nekura, span = 18..19): FadeObject(+0), FadeFilter(+1), ScreenBlend(+2), Blink(+3), Mosaic(+4), Clip(+5)...
-        let raw_clip_object = find_first(
+        let raw_se_play_obj = find_first(
+            &sigs,
+            raw_fade_object + 2,
+            raw_button_object - 6,
+            |cs| cs.has_argc(6) && (cs.str_mask & 0x004) != 0,
+            -1,
+        );
+        let mut raw_clip_object = find_first(
             &sigs,
             raw_fade_object + 1,
             raw_button_object - 3,
             |cs| (cs.has_argc(9) || cs.has_argc(8)) && cs.str_mask == 0,
             -1,
         );
+        if raw_clip_object < 0 && raw_se_play_obj > raw_fade_object + 2 {
+            raw_clip_object = raw_se_play_obj - 1;
+        }
         if raw_clip_object > 0 {
             bind(&mut map, raw_clip_object, FuncId::ClipObject);
             if raw_clip_object - 1 > raw_fade_object {
@@ -1060,6 +1115,11 @@ impl FuncMapper {
             );
             if raw_blink > 0 {
                 bind(&mut map, raw_blink, FuncId::BlinkObject);
+                if raw_blink + 2 < raw_button_object - 4 {
+                    raw_clip_object = raw_blink + 2;
+                    bind(&mut map, raw_blink + 1, FuncId::MosaicObject);
+                    bind(&mut map, raw_clip_object, FuncId::ClipObject);
+                }
                 if raw_blink - raw_fade_object >= 2 {
                     bind(&mut map, raw_fade_object + 1, FuncId::FadeFilterObject);
                 }
@@ -1072,8 +1132,6 @@ impl FuncMapper {
         }
 
         // ChangeObject(id, time, string_file, ...) MUST have a string argument at index 2 (str_mask & 0x4).
-        // NEVER blindly bind raw_button_object - 8 because legacy/older NeXAS builds have fewer
-        // functions between FadeObject and ButtonObject, which would mis-map MirrorObject or BlinkObject.
         let raw_change_object = find_first(
             &sigs,
             raw_fade_object + 1,
@@ -1081,6 +1139,24 @@ impl FuncMapper {
             |cs| cs.has_argc(4) && (cs.str_mask & 0x004) != 0,
             -1,
         );
+        let se_obj_slot = if raw_se_play_obj > 0 {
+            raw_se_play_obj
+        } else if raw_clip_object > 0
+            && ((raw_change_object > 0 && raw_change_object - raw_clip_object >= 6)
+                || (raw_change_object < 0 && raw_button_object - raw_clip_object >= 12))
+        {
+            raw_clip_object + 1
+        } else {
+            -1
+        };
+        if se_obj_slot > 0 {
+            bind(&mut map, se_obj_slot, FuncId::SEPlayObject);
+            if se_obj_slot + 3 < raw_button_object - 2 {
+                bind(&mut map, se_obj_slot + 1, FuncId::ScrollLinkObject);
+                bind(&mut map, se_obj_slot + 2, FuncId::BGMLinkObject);
+                bind(&mut map, se_obj_slot + 3, FuncId::RotateLinkObject);
+            }
+        }
         if raw_change_object > 0 {
             bind(&mut map, raw_change_object, FuncId::ChangeObject);
             if raw_change_object - 1 > raw_fade_object {
@@ -1095,6 +1171,10 @@ impl FuncMapper {
             if raw_change_object + 3 < raw_button_object - 2 {
                 bind(&mut map, raw_change_object + 3, FuncId::ChangeFilterObject);
             }
+            if raw_button_object - raw_change_object >= 8 {
+                bind(&mut map, raw_change_object + 4, FuncId::ChangeBlureObject);
+                bind(&mut map, raw_change_object + 5, FuncId::DeleteFilterObject);
+            }
         } else {
             // Find MirrorObject(id, mx, my): 3-arg non-string call right before ChangeObject / TileObject
             let mut raw_mirror = -1;
@@ -1107,9 +1187,24 @@ impl FuncMapper {
             }
             if raw_mirror > 0 {
                 bind(&mut map, raw_mirror, FuncId::MirrorObject);
+            } else if raw_button_object - raw_fade_object >= 17 {
+                // Modern engine where neither ChangeObject nor MirrorObject was called in scripts
+                let fallback_mirror = if raw_button_object - raw_fade_object >= 19 {
+                    raw_button_object - 9
+                } else {
+                    raw_button_object - 8
+                };
+                bind(&mut map, fallback_mirror, FuncId::MirrorObject);
             }
         }
-        bind(&mut map, raw_button_object - 2, FuncId::TileObject);
+        // 2019-2021 engines (Ai Kiss, Aonatsu, KeikenZero: ButtonObject - FadeObject == 9) have no
+        // TileObject yet; the slot right before HideObject is MirrorObject (hundreds of 3-arg calls
+        // flipping PlanePattern masks and FeelIcon SPMs). Later engines moved MirrorObject earlier.
+        if raw_button_object - raw_fade_object <= 11 {
+            bind(&mut map, raw_button_object - 2, FuncId::MirrorObject);
+        } else {
+            bind(&mut map, raw_button_object - 2, FuncId::TileObject);
+        }
         bind(&mut map, raw_button_object - 1, FuncId::HideObject);
         bind(&mut map, raw_button_object, FuncId::ButtonObject);
         bind(
@@ -1137,21 +1232,97 @@ impl FuncMapper {
             )
         };
         bind(&mut map, raw_is_exist_obj, FuncId::IsExistObject);
-        if raw_search_empty_obj > 0 {
-            bind(&mut map, raw_search_empty_obj, FuncId::SearchEmptyObject);
-            bind(&mut map, raw_search_empty_obj + 1, FuncId::HitCheckObject);
+        let raw_hit_check_obj = raw_is_exist_obj + 2;
+        if raw_hit_check_obj < raw_del_obj_group - 1 {
+            bind(&mut map, raw_is_exist_obj + 1, FuncId::SearchEmptyObject);
+            bind(&mut map, raw_hit_check_obj, FuncId::HitCheckObject);
         }
 
-        let raw_get_obj_x = find_first(
-            &sigs,
-            raw_is_exist_obj - 15,
-            raw_is_exist_obj - 6,
-            |cs| cs.has_argc(1) && cs.ret_val_count > 0,
-            raw_is_exist_obj - 12,
-        );
-        bind(&mut map, raw_get_obj_x - 3, FuncId::SetObjectAnimeNo);
-        bind(&mut map, raw_get_obj_x - 2, FuncId::GetObjectAnimeNo);
-        bind(&mut map, raw_get_obj_x - 1, FuncId::GetObjectAnimeMax);
+        // AsyncObject task functions sit between HitCheckObject and SetObjectGroup (protdef.h:4580..4780):
+        // - Mid-gen (AQUARIUM, Seifuku 1, Mayoigo, Seifuku 2/2.5): 19 slots (no ClearTaskAsyncObject or MoveAddExTaskAsyncObject)
+        // - Modern (Nekura / protdef.h): 21 slots (with ClearTaskAsyncObject + MoveAddExTaskAsyncObject)
+        let raw_set_obj_group = raw_del_obj_group - 1;
+        let raw_async_obj = raw_hit_check_obj + 1;
+        let async_obj_span = raw_set_obj_group - raw_async_obj;
+        if async_obj_span >= 19 {
+            let mut cur = raw_async_obj;
+            bind(&mut map, cur, FuncId::ClearAsyncObject);
+            cur += 1;
+            let has_clear_task = if async_obj_span >= 21 {
+                true
+            } else if async_obj_span == 19 {
+                false
+            } else {
+                !sigs.get(&cur).is_some_and(|cs| cs.has_argc(1))
+                    && !pe
+                        .as_ref()
+                        .and_then(|p| p.builtin_thunks.get(cur as usize))
+                        .is_some_and(|t| t.min_argc == 1)
+            };
+            if has_clear_task {
+                bind(&mut map, cur, FuncId::ClearTaskAsyncObject);
+                cur += 1;
+            }
+            bind(&mut map, cur, FuncId::StartAsyncObject);
+            cur += 1;
+            bind(&mut map, cur, FuncId::EndAsyncObject);
+            cur += 1;
+            bind(&mut map, cur, FuncId::MoveTaskAsyncObject);
+            cur += 1;
+            bind(&mut map, cur, FuncId::MoveAddTaskAsyncObject);
+            cur += 1;
+            if raw_set_obj_group - cur >= 15 {
+                bind(&mut map, cur, FuncId::MoveAddExTaskAsyncObject);
+                cur += 1;
+            }
+            let obj_tasks = [
+                FuncId::ZoomTaskAsyncObject,
+                FuncId::RotateTaskAsyncObject,
+                FuncId::TurnTaskAsyncObject,
+                FuncId::ShakeTaskAsyncObject,
+                FuncId::FadeTaskAsyncObject,
+                FuncId::HideTaskAsyncObject,
+                FuncId::AnimeTaskAsyncObject,
+                FuncId::SEPlayTaskAsyncObject,
+                FuncId::SleepTaskAsyncObject,
+                FuncId::SleepRandomTaskAsyncObject,
+                FuncId::JumpTaskAsyncObject,
+                FuncId::StopTaskAsyncObject,
+                FuncId::DelTaskAsyncObject,
+                FuncId::WaitEndAsyncObject,
+            ];
+            for (i, &fid) in obj_tasks.iter().enumerate() {
+                let id = cur + i as i32;
+                if id < raw_set_obj_group {
+                    bind(&mut map, id, fid);
+                }
+            }
+        }
+
+        // Legacy engines (ButtonObject - FadeObject <= 11) end the object query block with
+        // GetObjectX..GetObjectHeight (8 slots) right before IsExistObject; modern engines add
+        // GetObjectZoomX/Y + GetObjectFadeType/Param (12 slots). Anchor deterministically instead of
+        // searching for 1-arg queries, which can hit GetObjectAnimeNo/Max by accident.
+        let legacy_obj_block = raw_button_object - raw_fade_object <= 11;
+        let raw_get_obj_x = if legacy_obj_block {
+            raw_is_exist_obj - 8
+        } else {
+            raw_is_exist_obj - 12
+        };
+        if legacy_obj_block {
+            // Ai Kiss/Aonatsu: Origin, ZoomCenter, RotateCenter, SetObjectAnimeNo, GetObjectAnimeNo, GetObjectX
+            // KeikenZero adds GetObjectAnimeMax before GetObjectX.
+            let raw_origin_legacy = raw_button_object + 24;
+            bind(&mut map, raw_origin_legacy + 3, FuncId::SetObjectAnimeNo);
+            bind(&mut map, raw_origin_legacy + 4, FuncId::GetObjectAnimeNo);
+            if raw_get_obj_x - raw_origin_legacy >= 6 {
+                bind(&mut map, raw_origin_legacy + 5, FuncId::GetObjectAnimeMax);
+            }
+        } else {
+            bind(&mut map, raw_get_obj_x - 3, FuncId::SetObjectAnimeNo);
+            bind(&mut map, raw_get_obj_x - 2, FuncId::GetObjectAnimeNo);
+            bind(&mut map, raw_get_obj_x - 1, FuncId::GetObjectAnimeMax);
+        }
         bind(&mut map, raw_get_obj_x, FuncId::GetObjectX);
         bind(&mut map, raw_get_obj_x + 1, FuncId::GetObjectY);
         bind(&mut map, raw_get_obj_x + 2, FuncId::GetObjectActX);
@@ -1160,10 +1331,10 @@ impl FuncMapper {
         bind(&mut map, raw_get_obj_x + 5, FuncId::GetObjectOriginY);
         bind(&mut map, raw_get_obj_x + 6, FuncId::GetObjectWidth);
         bind(&mut map, raw_get_obj_x + 7, FuncId::GetObjectHeight);
-        let raw_origin = if raw_is_exist_obj - raw_get_obj_x >= 11 {
-            raw_get_obj_x - 8
+        let raw_origin = if legacy_obj_block {
+            raw_button_object + 24
         } else {
-            raw_get_obj_x - 5
+            raw_get_obj_x - 8
         };
         let raw_stop_obj = raw_origin - 1;
         bind(&mut map, raw_stop_obj, FuncId::StopObject);
@@ -1434,20 +1605,74 @@ impl FuncMapper {
             bind(&mut map, raw_player_name_menu + 7, FuncId::GetLanguageSaveScript);
             bind(&mut map, raw_player_name_menu + 8, FuncId::GetLanguageOS);
         }
-        // Game-specific Constagram builtins sit immediately after GetLanguageOS (e.g. Seifuku 603..606):
-        // verify by checking signature of +9 (0-arg) and +11 (1-str-arg) OR instagraminfo.dat present.
-        if !db.insta_posts.is_empty() && raw_player_name_menu + 12 < map.len() as i32 {
-            let raw_consta_base = raw_player_name_menu + 9;
+        // Game-specific Constagram builtins sit immediately after GetLanguageOS (e.g. Seifuku 603..607, Seifuku2 608..612)
+        let raw_consta_base = raw_player_name_menu + 9;
+        let has_consta = !db.insta_posts.is_empty()
+            || pe_builtin_count >= (raw_consta_base + 4) as usize
+            || (raw_consta_base..=raw_consta_base + 4).any(|id| sigs.contains_key(&id));
+        if has_consta && raw_consta_base + 4 < map.len() as i32 {
             bind(&mut map, raw_consta_base, FuncId::ConstaEnable);
             bind(&mut map, raw_consta_base + 1, FuncId::ConstaDisable);
             bind(&mut map, raw_consta_base + 2, FuncId::ConstaAddPost);
             bind(&mut map, raw_consta_base + 3, FuncId::ConstaIsRead);
+            bind(&mut map, raw_consta_base + 4, FuncId::ConstaHasUnread);
         }
+
+        // Heroine Produce / Ikusei builtins (e.g. Seifuku2 613..621)
+        let raw_produce_base = raw_player_name_menu + 14;
+        let has_produce = !db.produce_infos.is_empty()
+            || pe_builtin_count >= (raw_produce_base + 9) as usize
+            || (raw_produce_base..=raw_produce_base + 8).any(|id| sigs.contains_key(&id));
+        if has_produce && raw_produce_base + 8 < map.len() as i32 {
+            bind(&mut map, raw_produce_base, FuncId::ProduceEnable);
+            bind(&mut map, raw_produce_base + 1, FuncId::ProduceDisable);
+            bind(&mut map, raw_produce_base + 2, FuncId::Dummy);
+            bind(&mut map, raw_produce_base + 3, FuncId::Dummy);
+            bind(&mut map, raw_produce_base + 4, FuncId::ProduceSelect);
+            bind(&mut map, raw_produce_base + 5, FuncId::ProduceShowResult);
+            bind(&mut map, raw_produce_base + 6, FuncId::ProduceCommitFlags);
+            bind(&mut map, raw_produce_base + 7, FuncId::ProduceShowHud);
+            bind(&mut map, raw_produce_base + 8, FuncId::ProduceHideHud);
+        }
+
+        // Any remaining unmapped slots that point to a verified NOOP stub in the PE jump table are Dummy.
+        if let Some(ref pe_info) = pe {
+            for (idx, thunk) in pe_info.builtin_thunks.iter().enumerate() {
+                if idx < map.len() && map[idx] == FuncId::Unmapped && thunk.is_noop {
+                    map[idx] = FuncId::Dummy;
+                }
+            }
+        }
+
+        let inferred_op_count = pe
+            .as_ref()
+            .and_then(|p| p.vm_opcode_count)
+            .unwrap_or_else(|| {
+                if vfs.uses_u8_format || max_raw_id >= 550 {
+                    74
+                } else if max_raw_id >= 475 {
+                    73
+                } else {
+                    69
+                }
+            });
+        let pe_tag = if let Some(ref pe_info) = pe {
+            format!(
+                "PE({}:op={},fn={})+",
+                pe_info.exe_name,
+                pe_info.vm_opcode_count.unwrap_or(0),
+                pe_info.builtin_count.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
 
         mapper.raw_to_canonical = map;
         mapper.calibrated = true;
+        mapper.vm_opcode_count = inferred_op_count;
+        mapper.pe_analysis = pe;
         mapper.profile_name = format!(
-            "Dynamic(LoadScript={raw_load_script},SetMsg={raw_set_message},FadeIn={raw_fade_in},DelObj={raw_del_object},SetPlane={},SEStop={raw_se_stop})",
+            "{pe_tag}Dynamic(LoadScript={raw_load_script},SetMsg={raw_set_message},FadeIn={raw_fade_in},DelObj={raw_del_object},SetPlane={},SEStop={raw_se_stop})",
             raw_get_plane_no - 6
         );
         mapper

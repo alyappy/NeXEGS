@@ -1,9 +1,11 @@
 pub mod func_id;
 pub mod func_mapper;
+pub mod pe_analyzer;
 pub mod script;
 
 pub use func_id::FuncId;
 pub use func_mapper::FuncMapper;
+pub use pe_analyzer::{BuiltinThunkSig, PeAnalysis};
 pub use script::{BankDef, NexasScript, ScriptModule};
 
 #[cfg(test)]
@@ -20,10 +22,14 @@ mod tests {
         let root_path = Path::new(&root);
         let games = [
             "Ai Kiss",
-            "Nekura na Classmate ga Ore no Ibukuro o Tsukande Hanashite Kurenai",
-            "制服カノジョ",
-            "制服カノジョ2.5",
             "Aonatsu",
+            "経験ゼロなクラスメイトπ",
+            "AQUARIUM",
+            "制服カノジョ",
+            "制服カノジョまよいごエンゲージ",
+            "制服カノジョ2",
+            "制服カノジョ2.5",
+            "Nekura na Classmate ga Ore no Ibukuro o Tsukande Hanashite Kurenai",
         ];
         for folder in games {
             let full = root_path.join(folder);
@@ -31,7 +37,7 @@ mod tests {
                 continue;
             }
             let dir = full.to_string_lossy();
-            let vfs = NexasVfs::open(&full, TextEncoding::Auto, None).expect("open VFS");
+            let vfs = NexasVfs::open(&full, TextEncoding::Auto).expect("open VFS");
             let db = GameDatabase::load_all(&vfs);
             let mapper = FuncMapper::calibrate(&vfs, &db);
             assert!(mapper.is_calibrated(), "not calibrated for {dir}");

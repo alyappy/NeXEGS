@@ -54,8 +54,11 @@ impl WgpuRenderer {
             }
         }
 
-        // 5. Native ControlBar, right-edge SaveBar, Auto/SkipModeBar, and floating Constagram HUD icon in ADV gameplay
+        // 5. Native ControlBar, right-edge SaveBar, Auto/SkipModeBar, Produce HUD, and floating Constagram HUD icon
         if vm.overlay == OverlayState::None {
+            if vm.produce_hud.visible {
+                self.draw_produce_hud(vm, font);
+            }
             if vm.auto_mode {
                 self.draw_auto_skip_mode_bar(vm, true);
             } else if vm.skip_mode {
@@ -97,27 +100,15 @@ impl WgpuRenderer {
 
     fn draw_info_message_toast(&mut self, vm: &NexasVm, font: &mut FontSystem) {
         let ui = &vm.db.ui;
-        let sw = vm.db.screen_width as f32;
         let sh = vm.db.screen_height as f32;
         let ispec = ui.info_msg_font;
-        let px = ispec.height.clamp(18, 28) as f32;
+        let px_h = ispec.height.clamp(16, 30) as f32;
+        let px_w = if ispec.width > 0 { ispec.width.clamp(12, 30) as f32 } else { px_h };
         let cs = ispec.char_spacing as f32;
-        let tw = font.measure_text(&vm.info_message, px, cs);
-        let pad_x = 10.0f32;
-        let pad_y = 4.0f32;
-        let box_w = (tw + pad_x * 2.0).min(sw - 12.0);
-        let box_h = px + pad_y * 2.0;
-        let bx = 0.0f32;
-        let by = sh - box_h;
+        let pad_x = 12.0f32;
+        let bx = pad_x;
+        let by = sh - px_h - 10.0;
         let alpha = (vm.info_message_timer_ms / 400.0).clamp(0.0, 1.0);
-
-        let frame_a = ((ui.info_msg_frame_color >> 24) & 0xFF) as f32 / 255.0;
-        if frame_a > 0.02 {
-            let frame_col = argb_to_rgba(ui.info_msg_frame_color, (frame_a * 0.55).min(0.65) * alpha);
-            self.batch.push_solid(bx, by, box_w, box_h, frame_col);
-        } else {
-            self.batch.push_solid(bx, by, box_w, box_h, [0.0, 0.0, 0.0, 0.36 * alpha]);
-        }
 
         let tcol_argb = match vm.info_message_kind {
             InfoMsgKind::Normal => ui.info_msg_color,
@@ -126,21 +117,56 @@ impl WgpuRenderer {
             InfoMsgKind::BgmTitle => ui.bgm_title_color,
         };
         let tcol = argb_to_rgba(tcol_argb, alpha);
-        let out_col = Some([
-            ispec.outline_r as f32 / 255.0,
-            ispec.outline_g as f32 / 255.0,
-            ispec.outline_b as f32 / 255.0,
-            0.96 * alpha,
-        ]);
-        self.draw_text_styled(
+        let out_col = if ((ui.info_msg_frame_color >> 24) & 0xFF) > 0 {
+            Some(argb_to_rgba(ui.info_msg_frame_color, 0.96 * alpha))
+        } else {
+            Some([
+                ispec.outline_r as f32 / 255.0,
+                ispec.outline_g as f32 / 255.0,
+                ispec.outline_b as f32 / 255.0,
+                0.96 * alpha,
+            ])
+        };
+        let outline_lvl = if ispec.outline >= 0 { ispec.outline.max(1) } else { 2 };
+        let shadow_lvl = ispec.shadow.clamp(0, 2);
+        let bold_lvl = if ispec.bold >= 0 { ispec.bold } else { 1 };
+        self.draw_text_styled_wh(
             font,
             &vm.info_message,
-            bx + pad_x,
-            by + pad_y,
-            px,
+            bx,
+            by,
+            px_w,
+            px_h,
             cs,
             tcol,
             out_col,
+            outline_lvl,
+            shadow_lvl,
+            bold_lvl,
+            0,
+        );
+    }
+
+    fn draw_produce_hud(&mut self, vm: &NexasVm, font: &mut FontSystem) {
+        let sw = vm.db.screen_width as f32;
+        let scale = (sw / 1920.0).max(0.5);
+        let love = *vm.flags.get(&148).unwrap_or(&vm.produce_hud.love);
+        let follow = *vm.flags.get(&149).unwrap_or(&vm.produce_hud.follow);
+        let bx = sw - 540.0 * scale;
+        let by = 22.0 * scale;
+        let bw = 512.0 * scale;
+        let bh = 54.0 * scale;
+        self.batch.push_solid(bx, by, bw, bh, [0.06, 0.08, 0.14, 0.78]);
+        let label = format!("LOVE {love}%   FOLLOW {follow}");
+        self.draw_text_styled(
+            font,
+            &label,
+            bx + 20.0 * scale,
+            by + 13.0 * scale,
+            26.0 * scale,
+            0.5,
+            [1.0, 0.85, 0.92, 1.0],
+            Some([0.12, 0.05, 0.10, 0.95]),
             2,
             0,
             1,
@@ -849,13 +875,18 @@ impl WgpuRenderer {
             }
         }
 
-        // WaitIcon (animated when fully revealed OR paused on @k mid-line wait.)
+        // WaitIcon (animated when fully revealed OR paused on @k/@p mid-line wait.)
         if vm.persistent.config.show_wait_icon
             && vm.message.waiting_click
             && (vm.message.mid_wait_click
                 || vm.message.revealed_chars + 0.5 >= vm.message.parsed.total_chars as f32)
         {
-            let anim = if vm.message.is_already_read && ui.wait_icon_read_anim >= 0 {
+            let anim = if vm.message.mid_wait_click
+                && vm.message.mid_wait_is_page
+                && ui.wait_icon_enter_anim >= 0
+            {
+                ui.wait_icon_enter_anim
+            } else if vm.message.is_already_read && ui.wait_icon_read_anim >= 0 {
                 ui.wait_icon_read_anim
             } else {
                 ui.wait_icon_normal_anim
@@ -2794,6 +2825,7 @@ impl WgpuRenderer {
                             }
                             ConfigControlKind::Radio { .. }
                             | ConfigControlKind::ButtonEx { .. }
+                            | ConfigControlKind::Language { .. }
                             | ConfigControlKind::Checkbox
                             | ConfigControlKind::VoiceTab { .. }
                             | ConfigControlKind::SystemVoice { .. }
@@ -4048,6 +4080,177 @@ impl WgpuRenderer {
                     }
                     self.draw_extra_sound_bar(vm, font);
                 }
+            }
+            OverlayState::ProduceMenu {
+                produce_id,
+                selected_item,
+                selected_touch,
+                picking_touch,
+            } => {
+                let scale = (sw / 1920.0).max(0.5);
+                let px_x = sw * 0.48;
+                let px_y = sh * 0.34;
+                let card_w = 248.0 * scale;
+                let card_h = 260.0 * scale;
+                let gap = 22.0 * scale;
+
+                // Top status strip (LOVE / FOLLOW)
+                self.draw_produce_hud(vm, font);
+
+                // Title header pill
+                let title = vm
+                    .db
+                    .produce_infos
+                    .get(*produce_id)
+                    .map(|p| p.title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("いちゃらぶタイム");
+                self.batch.push_solid(
+                    24.0 * scale,
+                    64.0 * scale,
+                    380.0 * scale,
+                    88.0 * scale,
+                    [0.92, 0.38, 0.58, 0.90],
+                );
+                let step_lbl = if *picking_touch { "タッチ選択中" } else { "アイテム選択中" };
+                self.draw_text_styled(
+                    font,
+                    title,
+                    44.0 * scale,
+                    74.0 * scale,
+                    22.0 * scale,
+                    0.5,
+                    [1.0; 4],
+                    Some([0.35, 0.08, 0.18, 0.9]),
+                    1,
+                    0,
+                    1,
+                    0,
+                );
+                self.draw_text_styled(
+                    font,
+                    step_lbl,
+                    44.0 * scale,
+                    108.0 * scale,
+                    30.0 * scale,
+                    0.5,
+                    [1.0; 4],
+                    Some([0.35, 0.08, 0.18, 0.9]),
+                    2,
+                    0,
+                    1,
+                    0,
+                );
+
+                // 3 choice cards from ProduceSelectItem / ProduceTouchItem
+                let active_choices = if *picking_touch {
+                    vm.db.produce_touch_items.get(*produce_id)
+                } else {
+                    vm.db.produce_select_items.get(*produce_id)
+                };
+                let cur_sel = if *picking_touch { *selected_touch } else { *selected_item };
+                if let Some(arr) = active_choices {
+                    for (ci, ch) in arr.iter().enumerate() {
+                        if ch.label.is_empty() && ch.item_idx <= 0 {
+                            continue;
+                        }
+                        let cx = px_x + ci as f32 * (card_w + gap);
+                        let cy = px_y;
+                        let is_sel = ci == cur_sel;
+                        let hov = vm.mouse_x >= cx
+                            && vm.mouse_x <= cx + card_w
+                            && vm.mouse_y >= cy
+                            && vm.mouse_y <= cy + card_h;
+                        let bg = if is_sel {
+                            [0.98, 0.48, 0.66, 0.95]
+                        } else if hov {
+                            [0.92, 0.95, 1.0, 0.92]
+                        } else {
+                            [0.88, 0.90, 0.94, 0.88]
+                        };
+                        self.batch.push_solid(cx, cy, card_w, card_h, bg);
+                        self.batch.push_solid(
+                            cx + 8.0 * scale,
+                            cy + 8.0 * scale,
+                            card_w - 16.0 * scale,
+                            card_h - 68.0 * scale,
+                            [1.0, 1.0, 1.0, 0.94],
+                        );
+                        if !ch.image_id.is_empty() {
+                            if let Some((tex, tw, th)) = self.get_or_load_texture(&ch.image_id) {
+                                let max_iw = card_w - 28.0 * scale;
+                                let max_ih = card_h - 80.0 * scale;
+                                let isc = (max_iw / tw.max(1) as f32).min(max_ih / th.max(1) as f32);
+                                let dw = tw as f32 * isc;
+                                let dh = th as f32 * isc;
+                                self.batch.push_rect(
+                                    tex,
+                                    BlendMode::Alpha,
+                                    cx + (card_w - dw) * 0.5,
+                                    cy + 14.0 * scale + (max_ih - dh) * 0.5,
+                                    dw,
+                                    dh,
+                                    0.0,
+                                    0.0,
+                                    1.0,
+                                    1.0,
+                                    [1.0; 4],
+                                    [0.0; 4],
+                                );
+                            }
+                        }
+                        let lbl_px = 24.0 * scale;
+                        let lw = font.measure_text(&ch.label, lbl_px, 0.5);
+                        self.draw_text_styled(
+                            font,
+                            &ch.label,
+                            cx + (card_w - lw).max(8.0) * 0.5,
+                            cy + card_h - 46.0 * scale,
+                            lbl_px,
+                            0.5,
+                            if is_sel { [1.0; 4] } else { [0.16, 0.18, 0.24, 1.0] },
+                            if is_sel { Some([0.4, 0.08, 0.2, 0.9]) } else { None },
+                            if is_sel { 1 } else { 0 },
+                            0,
+                            1,
+                            0,
+                        );
+                    }
+                }
+
+                // Confirm button (`決定`) at bottom-right matching `ityalovetime.jpg`
+                let ok_x = px_x + 2.0 * (card_w + gap);
+                let ok_y = px_y + card_h + 44.0 * scale;
+                let ok_w = card_w;
+                let ok_h = 110.0 * scale;
+                let hov_ok = vm.mouse_x >= ok_x
+                    && vm.mouse_x <= ok_x + ok_w
+                    && vm.mouse_y >= ok_y
+                    && vm.mouse_y <= ok_y + ok_h;
+                self.batch.push_solid(
+                    ok_x,
+                    ok_y,
+                    ok_w,
+                    ok_h,
+                    if hov_ok { [0.98, 0.80, 0.22, 0.96] } else { [0.62, 0.65, 0.70, 0.94] },
+                );
+                let ok_lbl = "決定";
+                let ok_px = 38.0 * scale;
+                let ow = font.measure_text(ok_lbl, ok_px, 1.0);
+                self.draw_text_styled(
+                    font,
+                    ok_lbl,
+                    ok_x + (ok_w - ow) * 0.5,
+                    ok_y + (ok_h - ok_px) * 0.5,
+                    ok_px,
+                    1.0,
+                    [1.0; 4],
+                    Some([0.1, 0.1, 0.14, 0.95]),
+                    2,
+                    0,
+                    1,
+                    0,
+                );
             }
             OverlayState::None => {}
         }

@@ -27,10 +27,6 @@ struct Args {
     #[arg(long, default_value = "auto")]
     encoding: String,
 
-    /// Preferred script pack filename (e.g. Scriptid.pac)
-    #[arg(long)]
-    script: Option<String>,
-
     /// Graphics backend (auto, vulkan, opengl, dx12)
     #[arg(long, default_value = "auto")]
     renderer: String,
@@ -120,7 +116,6 @@ fn run_headless_verify(args: &Args, out_dir: &PathBuf) -> Result<()> {
         &args.game_dir,
         args.save_dir.clone(),
         enc,
-        args.script.as_deref(),
         backend,
         None,
     )
@@ -159,26 +154,26 @@ fn run_headless_verify(args: &Args, out_dir: &PathBuf) -> Result<()> {
     }
 
     // Discover clickable buttons on Title screen
-    let btn_ids: Vec<i32> = engine
+    let btn_keys: Vec<(i64, i32)> = engine
         .vm
         .objects
         .iter()
         .filter(|(_, o)| o.is_button && o.button_selectable && !o.hidden)
-        .map(|(&id, _)| id)
+        .map(|(&k, o)| (k, o.id))
         .collect();
     println!(
         "Title state: script={} bank={} select_btn={} buttons={:?} total_objs={}",
         engine.vm.cur_script_name,
         engine.vm.cur_bank,
         engine.vm.select_btn.active,
-        btn_ids,
+        btn_keys.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
         engine.vm.objects.len()
     );
 
     // Pick the first button (typically NEW GAME / START) and hover over its exact center.
     let mut click_pos = None;
-    if let Some(&first_btn) = btn_ids.first() {
-        let obj_clone = engine.vm.objects.get(&first_btn).cloned();
+    if let Some(&(first_key, first_btn)) = btn_keys.first() {
+        let obj_clone = engine.vm.objects.get(&first_key).cloned();
         if let Some(obj) = obj_clone {
             let (rx, ry, rw, rh) = engine.vm.object_screen_rect(&obj, &mut engine.renderer);
             let cx = rx + rw * 0.5;
@@ -272,18 +267,24 @@ fn run_headless_verify(args: &Args, out_dir: &PathBuf) -> Result<()> {
             pl.zoom_x.value(), pl.zoom_y.value(), pl.fade_param.value()
         );
     }
-    for (slot, st) in &engine.vm.stands {
+    for st in engine.vm.stands.values() {
         let b = engine.renderer.get_spm(&st.spm_file).map(|m| m.get_bounds(st.anim_no, st.pat_no)).unwrap_or_default();
         println!(
-            "   stand[{slot}]: no={} spm={:?} anim={} pat={} base=({:.1},{:.1}) move=({:.1},{:.1}) fade={:.1} bounds=({},{},{},{})",
-            st.stand_no, st.spm_file, st.anim_no, st.pat_no, st.base_x, st.base_y,
+            "   stand[p{},{}]: no={} spm={:?} anim={} pat={} base=({:.1},{:.1}) move=({:.1},{:.1}) fade={:.1} bounds=({},{},{},{})",
+            st.plane_id, st.slot, st.stand_no, st.spm_file, st.anim_no, st.pat_no, st.base_x, st.base_y,
             st.move_x.value(), st.move_y.value(), st.fade_param.value(), b.left, b.top, b.right, b.bottom
         );
     }
+    let (p0_sx, p0_sy) = engine
+        .vm
+        .planes
+        .get(&0)
+        .map(|p| (p.scroll_x.value(), p.scroll_y.value()))
+        .unwrap_or((0.0, 0.0));
     println!(
         "   effects: scroll=({:.1},{:.1}) fade={:.1} flash={:.1} | face={:?} speaker={:?} text={:?}",
-        engine.vm.effects.scroll_x.value(),
-        engine.vm.effects.scroll_y.value(),
+        p0_sx,
+        p0_sy,
         engine.vm.effects.fade_level.value(),
         engine.vm.effects.flash_level.value(),
         engine.vm.message.face_file,
@@ -369,7 +370,6 @@ impl ApplicationHandler for DesktopApp {
             &self.args.game_dir,
             self.args.save_dir.clone(),
             enc,
-            self.args.script.as_deref(),
             requested_backend,
             Some((instance, surface, size.width.max(1), size.height.max(1))),
         ) {

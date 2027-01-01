@@ -39,6 +39,9 @@ pub struct ParsedMessage {
     pub tokens: Vec<MsgToken>,
     pub total_chars: usize,
     pub no_wait: bool,
+    pub auto_advance_on_end: bool,
+    pub auto_advance_auto: bool,
+    pub text_speed_override: Option<i32>,
     pub has_d_tag: bool,
     pub starts_with_quote: bool,
 }
@@ -123,7 +126,10 @@ fn scan_digits(bytes: &[u8], start: usize, max_digits: usize) -> usize {
 
 fn match_voice_tag(s: &str, at_pos: usize) -> Option<(usize, String)> {
     let bytes = s.as_bytes();
-    if at_pos + 2 >= bytes.len() || bytes[at_pos] != b'@' || bytes[at_pos + 1] != b'v' {
+    if at_pos + 2 >= bytes.len()
+        || bytes[at_pos] != b'@'
+        || !matches!(bytes[at_pos + 1], b'v' | b'V')
+    {
         return None;
     }
     let p = at_pos + 2;
@@ -196,12 +202,64 @@ pub fn format_message_with_names(
             .to_owned(),
         ..Default::default()
     };
+    parse_segment_into(&mut res, raw_message, player_names, changed, -1, 0);
+    if let Some(first) = res.text.chars().next() {
+        res.starts_with_quote = is_opening_quote(first);
+    }
+    res
+}
 
+/// Incrementally parse and append an `AddMessage` fragment onto an existing `ParsedMessage`
+/// without resetting previously revealed text, inline event indices, or playing voice.
+/// Returns `Some(voice_id)` only if `raw_addition` itself introduces a new `@v` tag.
+pub fn append_message_segment(
+    existing: &mut ParsedMessage,
+    raw_addition: &str,
+    player_names: &[String; 3],
+    changed: &[bool; 3],
+) -> Option<String> {
+    let (start_color, start_size) = existing
+        .tokens
+        .last()
+        .map(|t| (t.color_index, t.font_size_idx))
+        .unwrap_or((-1, 0));
+    let mut seg = ParsedMessage::default();
+    parse_segment_into(&mut seg, raw_addition, player_names, changed, start_color, start_size);
+    existing.tokens.extend(seg.tokens);
+    existing.text.push_str(&seg.text);
+    existing.total_chars = existing.tokens.iter().map(MsgToken::char_count).sum();
+    // Trailing wait mode of the newly appended segment governs what happens at the new end of text.
+    existing.no_wait = seg.no_wait;
+    existing.auto_advance_on_end = seg.auto_advance_on_end;
+    existing.auto_advance_auto |= seg.auto_advance_auto;
+    existing.has_d_tag |= seg.has_d_tag;
+    if seg.text_speed_override.is_some() {
+        existing.text_speed_override = seg.text_speed_override;
+    }
+    if existing.text.chars().next().is_some_and(is_opening_quote) {
+        existing.starts_with_quote = true;
+    }
+    if !seg.voice_id.is_empty() {
+        existing.voice_id = seg.voice_id.clone();
+        Some(seg.voice_id)
+    } else {
+        None
+    }
+}
+
+fn parse_segment_into(
+    res: &mut ParsedMessage,
+    raw_message: &str,
+    player_names: &[String; 3],
+    changed: &[bool; 3],
+    start_color: i32,
+    start_size: i32,
+) {
     let msg = replace_name_macros_with_names(raw_message, player_names, changed);
 
     let mut buf = String::new();
-    let mut cur_color = -1i32;
-    let mut cur_size = 0i32;
+    let mut cur_color = start_color;
+    let mut cur_size = start_size;
     let bytes = msg.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -229,7 +287,7 @@ pub fn format_message_with_names(
         if b == b'@' && i + 1 < len {
             let code = bytes[i + 1];
             match code {
-                b'v' => {
+                b'v' | b'V' => {
                     if let Some((end_pos, vid)) = match_voice_tag(&msg, i) {
                         flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
                         if res.voice_id.is_empty() {
@@ -285,22 +343,32 @@ pub fn format_message_with_names(
                         }
                     }
                 }
-                b'c' => {
+                b'c' | b'o' => {
                     let num_end = scan_digits(bytes, i + 2, 3);
+                    flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
                     if num_end > i + 2 {
-                        flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
                         let c_val = msg[i + 2..num_end].parse::<i32>().unwrap_or(0);
                         cur_color = if c_val == 0 { -1 } else { c_val };
-                        i = num_end;
-                        continue;
                     }
+                    i = num_end;
+                    continue;
                 }
-                b's' | b'm' => {
+                b's' => {
                     let num_end = scan_digits(bytes, i + 2, 3);
                     if num_end > i + 2 {
                         flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
                         let s_val = msg[i + 2..num_end].parse::<i32>().unwrap_or(0);
                         cur_size = if (1..=6).contains(&s_val) { s_val } else { 0 };
+                        i = num_end;
+                        continue;
+                    }
+                }
+                b'm' => {
+                    // Native CMessageWindow @mNN (0x6cff70): 2-digit text reveal speed override (0..32)
+                    let num_end = scan_digits(bytes, i + 2, 2);
+                    if num_end > i + 2 {
+                        let spd = msg[i + 2..num_end].parse::<i32>().unwrap_or(16).clamp(0, 32);
+                        res.text_speed_override = Some(spd);
                         i = num_end;
                         continue;
                     }
@@ -328,13 +396,9 @@ pub fn format_message_with_names(
                 }
                 b'k' => {
                     flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
-                    // In native NeXAS:
-                    // - Mid-message `@k` pauses inline until click (`WaitClick`).
-                    // - Trailing `@k` defers the click wait to an explicit `WaitMessage()` call
-                    //   so post-SetMessage stand/emoji effects (`WaitStand`, `USER_FUNC[15/24/41]`,
-                    //   `RasterXObject`, etc.) run immediately BEFORE pausing for the user's click.
-                    //   (Backlog-only dummy messages like LIME `@d...@k` when `!window_open` still
-                    //   wait for 1 click in `vm.rs::set_message`.)
+                    // Mid-message `@k` pauses inline until click (`WaitClick`).
+                    // Trailing `@k` defers the click wait to an explicit `WaitMessage()` call
+                    // so post-SetMessage stand/emoji effects run immediately BEFORE pausing for click.
                     let rest_after = &msg[i + 2..];
                     let has_more_visible = !clean_inline(rest_after).trim().is_empty();
                     if has_more_visible {
@@ -346,7 +410,7 @@ pub fn format_message_with_names(
                             font_size_idx: cur_size,
                             pause_ms: 0,
                         });
-                    } else if !res.has_d_tag {
+                    } else if !res.has_d_tag && !res.auto_advance_on_end {
                         res.no_wait = true;
                     }
                     i += 2;
@@ -380,7 +444,16 @@ pub fn format_message_with_names(
                     continue;
                 }
                 b'e' => {
-                    res.no_wait = true;
+                    // Native CMessageWindow @e (0x6cf3f0): wait until typing & voice finish, then
+                    // auto-advance immediately without click wait (used before AddMessage or rapid lines).
+                    res.auto_advance_on_end = true;
+                    i += 2;
+                    continue;
+                }
+                b'a' => {
+                    // Native CMessageWindow @a (0x6cf390): 2-byte auto-advance tag (waits for typing +
+                    // voice + auto delay, or advances early on click). Never consumes following digits.
+                    res.auto_advance_auto = true;
                     i += 2;
                     continue;
                 }
@@ -403,11 +476,21 @@ pub fn format_message_with_names(
                     i = num_end;
                     continue;
                 }
-                b'f' | b'a' | b'o' => {
+                b'f' | b'g' | b'l' | b'q' => {
                     i = scan_digits(bytes, i + 2, 4);
                     continue;
                 }
-                b'h' => {
+                b'i' | b'I' => {
+                    let num_end = scan_digits(bytes, i + 2, 3);
+                    if num_end > i + 2 {
+                        flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
+                        let c_val = msg[i + 2..num_end].parse::<i32>().unwrap_or(0);
+                        cur_color = if c_val == 0 { -1 } else { c_val };
+                        i = num_end;
+                        continue;
+                    }
+                }
+                b'h' | b'H' => {
                     let mut j = i + 2;
                     while j < len
                         && (bytes[j].is_ascii_uppercase()
@@ -447,10 +530,6 @@ pub fn format_message_with_names(
     flush_text(&mut res.tokens, &mut buf, cur_color, cur_size);
 
     res.total_chars = res.tokens.iter().map(MsgToken::char_count).sum();
-    if let Some(first) = res.text.chars().next() {
-        res.starts_with_quote = is_opening_quote(first);
-    }
-    res
 }
 
 pub fn clean_inline(s: &str) -> String {
@@ -491,15 +570,22 @@ pub fn clean_inline_with_names(
                         }
                     }
                 }
-                b'k' | b'd' | b'p' | b'e' => {
+                b'k' | b'd' | b'p' | b'e' | b'a' | b'l' => {
                     i += 2;
                     continue;
                 }
-                b't' | b's' | b'c' | b'w' | b'f' | b'a' | b'b' | b'm' | b'o' => {
+                b't' | b's' | b'c' | b'w' | b'f' | b'g' | b'b' | b'm' | b'o' | b'q' => {
                     i = scan_digits(bytes, i + 2, 4);
                     continue;
                 }
-                b'h' => {
+                b'i' | b'I' => {
+                    let num_end = scan_digits(bytes, i + 2, 3);
+                    if num_end > i + 2 {
+                        i = num_end;
+                        continue;
+                    }
+                }
+                b'h' | b'H' => {
                     let mut j = i + 2;
                     while j < len
                         && (bytes[j].is_ascii_uppercase()
@@ -587,5 +673,24 @@ mod tests {
         let lime = format_message("結衣", "@dテストメッセージ@k");
         assert!(lime.has_d_tag);
         assert!(!lime.no_wait);
+
+        // `@e` waits for typing to finish then auto-advances (NOT frame-0 skip)
+        let auto_e = format_message("", "彼女を笑わせたこと、@e");
+        assert!(!auto_e.no_wait);
+        assert!(auto_e.auto_advance_on_end);
+
+        // `@m00@a` sets speed override=0 and auto_advance_auto without eating digits after @a
+        let aq = format_message("", "@m00@a2026年の記憶");
+        assert_eq!(aq.text_speed_override, Some(0));
+        assert!(aq.auto_advance_auto);
+        assert_eq!(aq.text, "2026年の記憶");
+
+        // Incremental AddMessage preserves original voice and appends only new tokens
+        let mut msg = format_message("芹香", "@v09012007「樹君？　@k");
+        let empty = [String::new(), String::new(), String::new()];
+        let new_v = append_message_segment(&mut msg, "@t0127名前呼びって！？@k", &empty, &[false; 3]);
+        assert_eq!(new_v, None);
+        assert_eq!(msg.voice_id, "09012007");
+        assert_eq!(msg.text, "「樹君？　名前呼びって！？");
     }
 }

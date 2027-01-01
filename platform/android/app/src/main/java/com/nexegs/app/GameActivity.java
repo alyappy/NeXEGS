@@ -122,7 +122,6 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback, Ch
         String gameDir = getIntent().getStringExtra("gameDir");
         String encoding = getIntent().getStringExtra("encoding");
         String renderer = getIntent().getStringExtra("renderer");
-        String scriptPack = getIntent().getStringExtra("scriptPack");
         cursorMode = getIntent().getBooleanExtra("cursorMode", false);
         cursorSpeed = getIntent().getFloatExtra("cursorSpeed", 1.35f);
         showFps = getSharedPreferences("nexegs_prefs", MODE_PRIVATE).getBoolean("show_fps", false);
@@ -152,11 +151,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback, Ch
 
         final String fEnc = encoding != null ? encoding : "auto";
         final String fRend = renderer != null ? renderer : "auto";
-        final String fPack = scriptPack != null ? scriptPack : "";
         final String fSave = saveDir.getAbsolutePath();
 
         engineHandler.post(() -> {
-            long h = NativeEngine.nativeCreate(gameDir, fSave, fEnc, fPack, fRend, cursorMode, cursorSpeed);
+            long h = NativeEngine.nativeCreate(gameDir, fSave, fEnc, fRend, cursorMode, cursorSpeed);
             engineHandle = h;
             if (h == 0L) {
                 runOnUiThread(() -> {

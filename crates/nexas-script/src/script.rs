@@ -274,6 +274,77 @@ fn materialize(raw: RawModule<'_>, enc: TextEncoding, strict_override: bool) -> 
 }
 
 impl NexasScript {
+    /// Normalize legacy NeXAS VM opcodes (`vm_opcode_count <= 67`) into the canonical 74-opcode ISA.
+    /// Modern 69/73/74-opcode scripts are untouched (zero-cost no-op).
+    pub fn normalize_legacy_opcodes(&mut self, vm_opcode_count: usize) {
+        if vm_opcode_count >= 69 {
+            return;
+        }
+        Self::normalize_module_opcodes(&mut self.main, vm_opcode_count);
+        for uf in self.user_funcs.values_mut() {
+            Self::normalize_module_opcodes(uf, vm_opcode_count);
+        }
+    }
+
+    fn normalize_module_opcodes(mod_: &mut ScriptModule, vm_opcode_count: usize) {
+        Self::normalize_code_slice(&mut mod_.init_code, vm_opcode_count);
+        Self::normalize_code_slice(&mut mod_.code, vm_opcode_count);
+    }
+
+    fn normalize_code_slice(code: &mut [i32], vm_opcode_count: usize) {
+        if vm_opcode_count == 67 {
+            // 67-opcode VM omitted op 47 (ShrUnsigned) and op 58 (ShrUnsignedVar),
+            // shifting IntToStr..StrToInt from 63..68 down to 61..66.
+            for chunk in code.chunks_exact_mut(2) {
+                let op = chunk[0];
+                if (47..=56).contains(&op) {
+                    chunk[0] = op + 1;
+                } else if (61..=66).contains(&op) {
+                    chunk[0] = op + 2;
+                }
+            }
+            return;
+        }
+        if vm_opcode_count <= 60 {
+            // 60-opcode legacy VM uses label-based control flow (op 30..33 label defs, op 1/2/3/36..42 jumps)
+            // and shifts IntToStr..Return to 57..59. Collect label positions first.
+            let mut label_pcs: HashMap<i32, i32> = HashMap::new();
+            for (pc, chunk) in code.chunks_exact(2).enumerate() {
+                if matches!(chunk[0], 30..=33) {
+                    label_pcs.entry(chunk[1]).or_insert(pc as i32);
+                }
+            }
+            for chunk in code.chunks_exact_mut(2) {
+                let op = chunk[0];
+                let arg = chunk[1];
+                match op {
+                    1 => {
+                        if let Some(&target_pc) = label_pcs.get(&arg) {
+                            chunk[0] = 65;
+                            chunk[1] = target_pc;
+                        }
+                    }
+                    2 => {
+                        if let Some(&target_pc) = label_pcs.get(&arg) {
+                            chunk[0] = 66;
+                            chunk[1] = target_pc;
+                        }
+                    }
+                    3 => {
+                        if let Some(&target_pc) = label_pcs.get(&arg) {
+                            chunk[0] = 67;
+                            chunk[1] = target_pc;
+                        }
+                    }
+                    57 => chunk[0] = 63,
+                    58 => chunk[0] = 64,
+                    59 => chunk[0] = 68,
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn parse(name: &str, data: &[u8], requested_enc: TextEncoding) -> Result<Self> {
         if data.len() < 16 {
             return Err(AssetError::InvalidFormat(

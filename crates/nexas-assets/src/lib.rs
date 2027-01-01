@@ -12,7 +12,8 @@ pub mod vfs;
 pub use dat_table::{DatCell, DatTable};
 pub use database::{
     inspect_game_folder, BgmDef, CgModeEntry, CharDef, EventDef, FontColorDef, GameDatabase,
-    InstaPostDef, ReplayModeEntry, StandDef, StandPosDef, SystemVoiceDef, VisualDef, VoiceTabDef,
+    InstaPostDef, ProduceChoiceDef, ProduceInfoDef, ProduceItemDef, ReplayModeEntry, StandDef,
+    StandPosDef, SystemVoiceDef, VisualDef, VoiceTabDef,
 };
 pub use encoding::{
     decode_bytes, detect_table_encoding, encode_bytes, fnv1a_lower_hash, strip_extension,
@@ -20,17 +21,21 @@ pub use encoding::{
 };
 pub use error::{AssetError, Result};
 pub use message::{
-    clean_inline, clean_inline_with_names, format_message, format_message_with_names,
-    is_kinsoku_head_prohibited, is_opening_quote, MsgToken, MsgTokenKind, ParsedMessage,
+    append_message_segment, clean_inline, clean_inline_with_names, format_message,
+    format_message_with_names, is_kinsoku_head_prohibited, is_opening_quote, MsgToken,
+    MsgTokenKind, ParsedMessage,
 };
 pub use pac::{PacArchive, PacEntry};
 pub use rule_mask::RuleMask;
 pub use spm::{SpmAnim, SpmAnimFrame, SpmBounds, SpmLayer, SpmModel, SpmPattern};
 pub use ui_config::{
     AdvSampleConfig, ConfigStringPos, ExtraModeConfig, FontSpec, NativePlayerNameConfig,
-    NativeUiConfig, UiButtonDef, UiButtonExDef, UiSpmKind,
+    NativeUiConfig, UiButtonDef, UiButtonExDef, UiButtonLangDef, UiSpmKind,
 };
-pub use vfs::{GameFolderInfo, MovieLocator, NamedBytes, NexasVfs};
+pub use vfs::{
+    GameFolderInfo, MovieLocator, NamedBytes, NexasVfs, LANGUAGE_CN_CN, LANGUAGE_CN_TW,
+    LANGUAGE_EN, LANGUAGE_JP, LANGUAGE_NONE,
+};
 
 #[cfg(test)]
 mod tests {
@@ -142,7 +147,8 @@ mod tests {
         assert!(lime.has_d_tag);
         assert!(!lime.no_wait, "trailing @k must wait for click (not skip all LIME bubbles!)");
         let end_no_wait = format_message_with_names("Yui", "Continue immediately@e", &names, &[false; 3]);
-        assert!(end_no_wait.no_wait, "@e must suppress click wait");
+        assert!(end_no_wait.auto_advance_on_end, "@e must trigger auto-advance after reveal");
+        assert!(!end_no_wait.no_wait, "@e must not skip line on frame 0");
     }
 
     #[test]
@@ -152,11 +158,15 @@ mod tests {
         };
         let root_path = Path::new(&root);
         let games = [
-            ("Nekura na Classmate ga Ore no Ibukuro o Tsukande Hanashite Kurenai", 1920, 1080, true),
-            ("制服カノジョ", 1920, 1080, false),
-            ("制服カノジョ2.5", 1920, 1080, false),
-            ("Aonatsu", 1280, 720, false),
             ("Ai Kiss", 1280, 720, false),
+            ("Aonatsu", 1280, 720, false),
+            ("経験ゼロなクラスメイトπ", 1920, 1080, false),
+            ("AQUARIUM", 1920, 1080, false),
+            ("制服カノジョ", 1920, 1080, false),
+            ("制服カノジョまよいごエンゲージ", 1920, 1080, false),
+            ("制服カノジョ2", 1920, 1080, false),
+            ("制服カノジョ2.5", 1920, 1080, false),
+            ("Nekura na Classmate ga Ore no Ibukuro o Tsukande Hanashite Kurenai", 1920, 1080, true),
         ];
         for (folder, exp_w, exp_h, exp_u8) in games {
             let full = root_path.join(folder);
@@ -164,7 +174,7 @@ mod tests {
                 continue;
             }
             let dir = full.to_string_lossy();
-            let vfs = NexasVfs::open(&full, TextEncoding::Auto, None).expect("open VFS");
+            let vfs = NexasVfs::open(&full, TextEncoding::Auto).expect("open VFS");
             assert_eq!(vfs.uses_u8_format, exp_u8, "u8 mismatch for {dir}");
             let db = GameDatabase::load_all(&vfs);
             assert_eq!(db.screen_width, exp_w, "width mismatch for {dir}");
@@ -217,6 +227,25 @@ mod tests {
                     "Aonatsu HelpChip 9-slice must start at Interface.spm#139 (not 140)"
                 );
             }
+            if folder == "経験ゼロなクラスメイトπ" {
+                assert_eq!(db.ui.msg_win_y, 754, "KeikenZero 2021 delta=45 msg_win_y");
+                assert_eq!(db.ui.msg_text_x, 510, "KeikenZero 2021 delta=45 msg_text_x");
+                assert_eq!(db.ui.msg_text_width, 1095, "KeikenZero 2021 delta=45 msg_text_width");
+                assert_eq!(db.ui.face_x, 75, "KeikenZero 2021 delta=45 face_x");
+                assert_eq!(db.ui.face_y, -105, "KeikenZero 2021 delta=45 face_y");
+            }
+            if folder == "AQUARIUM" {
+                assert_eq!(db.ui.msg_win_y, 720, "AQUARIUM msg_win_y");
+                assert!(db.ui.select_left_anim >= 0, "AQUARIUM select_left_anim");
+            }
+            if folder == "制服カノジョ2" {
+                assert!(!db.produce_infos.is_empty(), "Seifuku 2 ProduceInfo.dat must load");
+                assert!(!db.produce_items.is_empty(), "Seifuku 2 ProduceItem.dat must load");
+            }
+            assert!(
+                db.ui.select_left_anim >= 0,
+                "select_left_anim must be parsed for {dir}"
+            );
             println!(
                 "[OK] {} | {}x{} | enc={:?} | vis={} stand={} bgm={} primary_font={} cursor={}#{} ctrl_btns={} save_slots={}",
                 db.game_title,

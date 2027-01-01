@@ -2,21 +2,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use nexas_assets::{
-    clean_inline_with_names, fnv1a_lower_hash, format_message_with_names, strip_extension,
-    strip_path, to_lower_ascii, DatTable, GameDatabase, MsgTokenKind, NexasVfs, SpmBounds,
-    SpmModel,
+    append_message_segment, clean_inline_with_names, fnv1a_lower_hash, format_message_with_names,
+    strip_extension, strip_path, to_lower_ascii, DatTable, GameDatabase, MsgTokenKind, NexasVfs,
+    SpmBounds, SpmModel,
 };
 use nexas_script::{FuncId, FuncMapper, NexasScript, ScriptModule};
 
 use crate::audio::AudioMixer;
 use crate::save::{PersistentGlobalData, SaveManager, SaveSlotData, SavedFrame};
 use crate::scene::{
-    decode_nexas_time, BackLogEntry, CheckWindowAction, ChoiceItem, FullscreenMovieState,
-    InfoMsgKind, MessageState, ObjectGroup, ObjectKind, OverlayState, ParticleItem,
-    PendingTextEdit, PlaneState, SaveToolMode, SceneObject, SceneSnapshot, ScreenEffects,
-    ScreenTransition, StandState, TransitionKind, Tween, FADE_ALPHA, FILTER_NORMAL, NOCHANGEVALUE,
-    OBJATTR_ANIMEENDDELETE, OBJATTR_BG_MOVIE, OBJATTR_MASK, OBJATTR_NOLOOPANIME,
-    OBJATTR_RANDOMANIME,
+    decode_nexas_time, pk, video_key, AsyncTaskStep, AsyncTaskTrack, BackLogEntry,
+    CheckWindowAction, ChoiceItem, FullscreenMovieState, InfoMsgKind, MessageState, ObjectGroup,
+    ObjectKind, OverlayState, ParticleItem, PendingTextEdit, PlaneState, ProduceHudState,
+    SaveToolMode, SceneKey, SceneObject, SceneSnapshot, ScreenEffects, ScreenTransition,
+    StandState, TransitionKind, Tween, FADE_ALPHA, FILTER_NORMAL, NOCHANGEVALUE,
+    OBJATTR_ANIMEENDDELETE, OBJATTR_BG_MOVIE, OBJATTR_MASK, OBJATTR_NOLINKPLANE,
+    OBJATTR_NOLOOPANIME, OBJATTR_NOSCROLL, OBJATTR_RANDOMANIME,
 };
 use crate::video::{VideoManager, FULLSCREEN_MOVIE_ID};
 
@@ -58,6 +59,7 @@ struct StackVal {
     int_val: i32,
     str_val: String,
     is_str: bool,
+    is_relative: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +89,7 @@ pub enum ConfigControlKind {
     CharVoiceToggle { enabled: bool },
     CharVoiceSlider,
     ButtonEx { sys_flg: i32, flg_val: i32 },
+    Language { slt_type: i32, lang_id: i32 },
     StaticButton,
 }
 
@@ -191,6 +194,9 @@ pub struct NexasVm {
     call_stack: Vec<CallFrame>,
     eval_stack: Vec<StackVal>,
     param_stack: Vec<StackVal>,
+    param_min_clamps: HashMap<usize, i32>,
+    param_max_clamps: HashMap<usize, i32>,
+    param_is_relative: HashMap<usize, bool>,
 
     // Accumulator registers
     val_int: i32,
@@ -204,9 +210,9 @@ pub struct NexasVm {
     pub clock_ms: f64,
     pub cur_plane: i32,
     pub planes: BTreeMap<i32, PlaneState>,
-    pub stands: BTreeMap<i32, StandState>,
-    pub objects: BTreeMap<i32, SceneObject>,
-    pub object_groups: BTreeMap<i32, ObjectGroup>,
+    pub stands: BTreeMap<SceneKey, StandState>,
+    pub objects: BTreeMap<SceneKey, SceneObject>,
+    pub object_groups: BTreeMap<SceneKey, ObjectGroup>,
     pub effects: ScreenEffects,
     pub faded_out_black: bool,
     pub transition: ScreenTransition,
@@ -252,12 +258,16 @@ pub struct NexasVm {
     pub save_bar_scroll: usize,
     pub hovered_help: Option<(String, (f32, f32, f32, f32))>,
     pub pending_save_slot: Option<usize>,
+    pub pending_ui_language_reload: Option<i32>,
     pub player_names: [String; 3],
     pub player_name_changed: [bool; 3],
     pub pending_text_edit: Option<PendingTextEdit>,
     pub consta_enabled: bool,
     pub consta_session_posts: Vec<String>,
     pub consta_story_char_idx: i32,
+    pub produce_enabled: bool,
+    pub produce_id: i32,
+    pub produce_hud: ProduceHudState,
     pub check_win_dont_ask: bool,
     pub cfg_voice_tab: usize,
     pub cfg_font_color_idx: usize,
@@ -374,6 +384,9 @@ impl NexasVm {
             call_stack: Vec::new(),
             eval_stack: Vec::new(),
             param_stack: Vec::new(),
+            param_min_clamps: HashMap::new(),
+            param_max_clamps: HashMap::new(),
+            param_is_relative: HashMap::new(),
             val_int: 0,
             val_str: String::new(),
             val_is_str: false,
@@ -434,12 +447,16 @@ impl NexasVm {
             save_bar_scroll: 0,
             hovered_help: None,
             pending_save_slot: None,
+            pending_ui_language_reload: None,
             player_names,
             player_name_changed,
             pending_text_edit: None,
             consta_enabled: false,
             consta_session_posts: Vec::new(),
             consta_story_char_idx: -1,
+            produce_enabled: false,
+            produce_id: -1,
+            produce_hud: ProduceHudState::default(),
             check_win_dont_ask: false,
             cfg_voice_tab: 0,
             cfg_font_color_idx: 0,
@@ -545,12 +562,13 @@ impl NexasVm {
             return Some(Arc::clone(sc));
         }
         let nb = self.vfs.read_script(name)?;
-        let sc = NexasScript::parse(
+        let mut sc = NexasScript::parse(
             strip_extension(&nb.resolved_name),
             &nb.data,
             self.vfs.encoding(),
         )
         .ok()?;
+        sc.normalize_legacy_opcodes(self.mapper.vm_opcode_count);
         let arc = Arc::new(sc);
         self.scripts.insert(key, Arc::clone(&arc));
         Some(arc)
@@ -573,6 +591,9 @@ impl NexasVm {
         self.call_stack.clear();
         self.eval_stack.clear();
         self.param_stack.clear();
+        self.param_min_clamps.clear();
+        self.param_max_clamps.clear();
+        self.param_is_relative.clear();
         self.clear_waits();
         self.message.waiting_click = false;
         self.waiting_choice = false;
@@ -705,19 +726,29 @@ impl NexasVm {
             }
         }
 
-        // Advance text reveal, inline @w/@t/@k/@h/@v/@d tokens, Auto mode, and Skip mode while waiting for click
+        // Advance text reveal, inline @w/@t/@k/@p/@h/@v/@d/@e/@a/@m tokens, Auto mode, and Skip mode
         if self.message.waiting_click {
-            let speed = self.persistent.config.text_speed;
+            let speed = self
+                .message
+                .parsed
+                .text_speed_override
+                .unwrap_or(self.persistent.config.text_speed);
             let total = self.message.parsed.total_chars as f32;
             let already_fast = self.message.is_already_read
                 && self.config_opt("msg_chk_21", 0) != 0;
-            if self.skip_mode || self.ctrl_held || speed >= 32 || already_fast || self.message.instant_reveal_active {
+            if self.skip_mode
+                || self.ctrl_held
+                || speed >= 32
+                || already_fast
+                || self.message.instant_reveal_active
+            {
                 self.message.revealed_chars = total;
                 self.message.pause_timer_ms = 0.0;
                 self.message.mid_wait_click = false;
+                self.message.mid_wait_is_page = false;
                 self.process_message_inline_events(true);
             } else if self.message.mid_wait_click {
-                // Waiting for user click on @k mid-line pause
+                // Waiting for user click on @k or @p mid-line pause
             } else if self.message.pause_timer_ms > 0.0 {
                 self.message.pause_timer_ms = (self.message.pause_timer_ms - dt).max(0.0);
                 if self.message.pause_timer_ms <= 0.0 {
@@ -747,8 +778,7 @@ impl NexasVm {
             if (self.skip_mode || self.ctrl_held) && can_skip {
                 self.message.waiting_click = false;
                 self.message.windowless_active = false;
-            } else if self.auto_mode
-                && !self.message.mid_wait_click
+            } else if !self.message.mid_wait_click
                 && self.message.pause_timer_ms <= 0.0
                 && self.message.revealed_chars >= total
             {
@@ -757,13 +787,22 @@ impl NexasVm {
                     .lock()
                     .map(|a| a.is_voice_playing())
                     .unwrap_or(false);
-                if !voice_busy {
-                    let delay_ms = 400.0 + (32 - self.persistent.config.auto_speed).max(0) as f32 * 90.0;
-                    self.auto_timer_ms += dt;
-                    if self.auto_timer_ms >= delay_ms {
+                if self.message.parsed.auto_advance_on_end {
+                    // `@e`: advance immediately once text reveal & active voice complete
+                    if !voice_busy || self.fast_forward_waits {
                         self.auto_timer_ms = 0.0;
                         self.message.waiting_click = false;
                         self.message.windowless_active = false;
+                    }
+                } else if self.auto_mode || self.message.parsed.auto_advance_auto {
+                    if !voice_busy {
+                        let delay_ms = 400.0 + (32 - self.persistent.config.auto_speed).max(0) as f32 * 90.0;
+                        self.auto_timer_ms += dt;
+                        if self.auto_timer_ms >= delay_ms {
+                            self.auto_timer_ms = 0.0;
+                            self.message.waiting_click = false;
+                            self.message.windowless_active = false;
+                        }
                     }
                 }
             }
@@ -829,18 +868,18 @@ impl NexasVm {
             }
         }
         if self.wait_obj_id != -2 {
-            if ff || !self.is_object_animating(self.wait_obj_id) {
+            if ff || !self.is_object_animating(self.cur_plane, self.wait_obj_id) {
                 if ff {
-                    self.finish_object_anims(self.wait_obj_id);
+                    self.finish_object_anims(self.cur_plane, self.wait_obj_id);
                 }
                 self.wait_obj_id = -2;
             }
         }
         if self.wait_movie_obj_id != -2 {
             let movie_done = if self.wait_movie_obj_id < 0 {
-                self.objects.iter().all(|(&id, o)| {
+                self.objects.values().all(|o| {
                     !matches!(o.kind, ObjectKind::Movie { looping: false, .. })
-                        || self.videos.is_finished(id)
+                        || self.videos.is_finished(video_key(o.plane_id, o.id))
                 })
             } else {
                 self.videos.is_finished(self.wait_movie_obj_id)
@@ -851,18 +890,24 @@ impl NexasVm {
             }
         }
         if self.wait_stand_pos != -2 {
-            if ff || !self.is_stand_animating(self.wait_stand_pos) {
+            if ff || !self.is_stand_animating(self.cur_plane, self.wait_stand_pos) {
                 if ff {
-                    self.finish_stand_anims(self.wait_stand_pos);
+                    self.finish_stand_anims(self.cur_plane, self.wait_stand_pos);
                 }
                 self.wait_stand_pos = -2;
             }
         }
         if self.wait_scroll {
-            if ff || (!self.effects.scroll_x.is_active() && !self.effects.scroll_y.is_active()) {
+            let scrolling = self
+                .planes
+                .values()
+                .any(|p| p.scroll_x.is_active() || p.scroll_y.is_active());
+            if ff || !scrolling {
                 if ff {
-                    self.effects.scroll_x.finish();
-                    self.effects.scroll_y.finish();
+                    for p in self.planes.values_mut() {
+                        p.scroll_x.finish();
+                        p.scroll_y.finish();
+                    }
                 }
                 self.wait_scroll = false;
             }
@@ -972,8 +1017,6 @@ impl NexasVm {
         self.effects.fade_level.tick(dt);
         self.effects.flash_level.tick(dt);
         self.effects.sepia.tick(dt);
-        self.effects.scroll_x.tick(dt);
-        self.effects.scroll_y.tick(dt);
         self.effects.zoom_x.tick(dt);
         self.effects.zoom_y.tick(dt);
         self.effects.zoom_cx.tick(dt);
@@ -988,6 +1031,8 @@ impl NexasVm {
             plane.move_y.tick(dt);
             plane.plane_x.tick(dt);
             plane.plane_y.tick(dt);
+            plane.scroll_x.tick(dt);
+            plane.scroll_y.tick(dt);
             plane.zoom_x.tick(dt);
             plane.zoom_y.tick(dt);
             plane.fade_param.tick(dt);
@@ -1023,6 +1068,167 @@ impl NexasVm {
             }
         }
         for s in del_stands {
+            self.stands.remove(&s);
+        }
+
+        // Tick AsyncStand task lists
+        let mut async_del_stands = Vec::new();
+        for (&slot, st) in &mut self.stands {
+            let track_ids: Vec<i32> = st.async_tasks.keys().copied().collect();
+            let mut should_del = false;
+            for tid in track_ids {
+                let mut steps_ran = 0usize;
+                loop {
+                    if steps_ran >= 16 {
+                        break;
+                    }
+                    let Some(track) = st.async_tasks.get_mut(&tid) else {
+                        break;
+                    };
+                    if !track.running || track.finished {
+                        break;
+                    }
+                    if track.timer_ms > 0.0 {
+                        track.timer_ms = (track.timer_ms - dt).max(0.0);
+                        if track.timer_ms > 0.0 {
+                            break;
+                        }
+                    }
+                    if track.pc >= track.steps.len() {
+                        track.running = false;
+                        track.finished = true;
+                        break;
+                    }
+                    let step = track.steps[track.pc].clone();
+                    track.pc += 1;
+                    steps_ran += 1;
+                    match step {
+                        AsyncTaskStep::Move { time, x, rel_x, y, rel_y } => {
+                            if x != NOCHANGEVALUE {
+                                let tx = if rel_x { st.move_x.value() + x as f32 } else { x as f32 };
+                                st.move_x.start_to(tx, time);
+                            }
+                            if y != NOCHANGEVALUE {
+                                let ty = if rel_y { st.move_y.value() + y as f32 } else { y as f32 };
+                                st.move_y.start_to(ty, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::MoveAdd { time, dx, dy } => {
+                            if dx != NOCHANGEVALUE { st.add_x.start_to(dx as f32, time); }
+                            if dy != NOCHANGEVALUE { st.add_y.start_to(dy as f32, time); }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Zoom { time, zx, rel_zx, zy, rel_zy } => {
+                            if zx != NOCHANGEVALUE {
+                                let tz = if rel_zx { st.zoom_x.value() + zx as f32 } else { zx as f32 };
+                                st.zoom_x.start_to(tz, time);
+                            }
+                            if zy != NOCHANGEVALUE {
+                                let tz = if rel_zy { st.zoom_y.value() + zy as f32 } else { zy as f32 };
+                                st.zoom_y.start_to(tz, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Rotate { time, angle } => {
+                            if angle != NOCHANGEVALUE { st.rotate.start_to(angle as f32, time); }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Turn { time, rx, ry } => {
+                            if rx != NOCHANGEVALUE { st.turn_x.start_to(rx as f32, time); }
+                            if ry != NOCHANGEVALUE { st.turn_y.start_to(ry as f32, time); }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Shake { time, mode, amp, period } => {
+                            st.shake.start(time, mode, amp, period);
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Fade { time, ftype, rel_ft, fval, rel_fv } => {
+                            if ftype != NOCHANGEVALUE {
+                                st.fade_type = if rel_ft { st.fade_type + ftype } else { ftype };
+                            }
+                            if fval != NOCHANGEVALUE {
+                                let tv = if rel_fv { st.fade_param.value() + fval as f32 } else { fval as f32 };
+                                st.fade_param.start_to(tv, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Sleep { time } => {
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::SleepRandom { min_time, max_time } => {
+                            let lo = min_time.min(max_time).max(0) as u64;
+                            let hi = min_time.max(max_time).max(0) as u64;
+                            let span = (hi - lo + 1).max(1);
+                            let picked = lo + (Self::next_rand_u64(&mut self.rng_state) % span);
+                            let dur = (picked as f32) * 10.0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Jump { target_idx, max_loops } => {
+                            let jump_pc = track.pc - 1;
+                            let count = track.jump_counts.entry(jump_pc).or_insert(0);
+                            if max_loops < 0 || *count < max_loops {
+                                *count += 1;
+                                track.pc = target_idx.min(track.steps.len());
+                            }
+                        }
+                        AsyncTaskStep::Stop => {
+                            track.running = false;
+                            track.finished = true;
+                            break;
+                        }
+                        AsyncTaskStep::Delete => {
+                            track.running = false;
+                            track.finished = true;
+                            should_del = true;
+                            break;
+                        }
+                        AsyncTaskStep::Hide { .. }
+                        | AsyncTaskStep::Anime { .. }
+                        | AsyncTaskStep::SEPlay { .. } => {}
+                    }
+                }
+            }
+            if should_del {
+                async_del_stands.push(slot);
+            }
+        }
+        for s in async_del_stands {
             self.stands.remove(&s);
         }
 
@@ -1085,36 +1291,242 @@ impl NexasVm {
                         && (obj.attr & OBJATTR_ANIMEENDDELETE) != 0
                         && metrics.spm_anim_finished(spm, *anim_no, *elapsed_ms as i64)
                     {
-                        del_objs.push(id);
+                        del_objs.push((id, video_key(obj.plane_id, obj.id)));
                     }
                 }
             }
         }
-        for id in del_objs {
-            self.videos.stop(id);
-            self.objects.remove(&id);
+        for (key, vk) in del_objs {
+            self.videos.stop(vk);
+            self.objects.remove(&key);
+        }
+
+        // Tick AsyncObject task lists (e.g. Seifuku2 focus button zoom pulse loops)
+        let mut async_del_objs = Vec::new();
+        let mut async_se_files: Vec<String> = Vec::new();
+        for (&id, obj) in &mut self.objects {
+            let track_ids: Vec<i32> = obj.async_tasks.keys().copied().collect();
+            let mut should_del = false;
+            for tid in track_ids {
+                let mut steps_ran = 0usize;
+                loop {
+                    if steps_ran >= 16 {
+                        break;
+                    }
+                    let Some(track) = obj.async_tasks.get_mut(&tid) else {
+                        break;
+                    };
+                    if !track.running || track.finished {
+                        break;
+                    }
+                    if track.timer_ms > 0.0 {
+                        track.timer_ms = (track.timer_ms - dt).max(0.0);
+                        if track.timer_ms > 0.0 {
+                            break;
+                        }
+                    }
+                    if track.pc >= track.steps.len() {
+                        track.running = false;
+                        track.finished = true;
+                        break;
+                    }
+                    let step = track.steps[track.pc].clone();
+                    track.pc += 1;
+                    steps_ran += 1;
+                    match step {
+                        AsyncTaskStep::Move { time, x, rel_x, y, rel_y } => {
+                            if x != NOCHANGEVALUE {
+                                let tx = if rel_x { obj.x.value() + x as f32 } else { x as f32 };
+                                obj.x.start_to(tx, time);
+                            }
+                            if y != NOCHANGEVALUE {
+                                let ty = if rel_y { obj.y.value() + y as f32 } else { y as f32 };
+                                obj.y.start_to(ty, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::MoveAdd { time, dx, dy } => {
+                            if dx != NOCHANGEVALUE { obj.add_x.start_to(dx as f32, time); }
+                            if dy != NOCHANGEVALUE { obj.add_y.start_to(dy as f32, time); }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Zoom { time, zx, rel_zx, zy, rel_zy } => {
+                            if zx != NOCHANGEVALUE {
+                                obj.zoom_cycle_x.stop();
+                                let tz = if rel_zx { obj.zoom_x.value() + zx as f32 } else { zx as f32 };
+                                obj.zoom_x.start_to(tz, time);
+                            }
+                            if zy != NOCHANGEVALUE {
+                                obj.zoom_cycle_y.stop();
+                                let tz = if rel_zy { obj.zoom_y.value() + zy as f32 } else { zy as f32 };
+                                obj.zoom_y.start_to(tz, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Rotate { time, angle } => {
+                            if angle != NOCHANGEVALUE {
+                                obj.rot_cycle.stop();
+                                obj.rotate_speed = 0.0;
+                                obj.rotate.start_to(angle as f32, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Turn { time, rx, ry } => {
+                            if rx != NOCHANGEVALUE { obj.turn_x.start_to(rx as f32, time); }
+                            if ry != NOCHANGEVALUE { obj.turn_y.start_to(ry as f32, time); }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Shake { time, mode, amp, period } => {
+                            obj.shake.start(time, mode, amp, period);
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Fade { time, ftype, rel_ft, fval, rel_fv } => {
+                            if ftype != NOCHANGEVALUE {
+                                obj.fade_type = if rel_ft { obj.fade_type + ftype } else { ftype };
+                            }
+                            if fval != NOCHANGEVALUE {
+                                let tv = if rel_fv { obj.fade_param.value() + fval as f32 } else { fval as f32 };
+                                obj.fade_param.start_to(tv, time);
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Hide { hidden } => {
+                            obj.hidden = hidden;
+                        }
+                        AsyncTaskStep::Anime { time, anim_no, pat_no } => {
+                            if let ObjectKind::Anime {
+                                anim_no: ref mut a,
+                                pat_override: ref mut p,
+                                elapsed_ms: ref mut e,
+                                ..
+                            } = obj.kind
+                            {
+                                if anim_no >= 0 { *a = anim_no; *e = 0.0; }
+                                *p = pat_no;
+                            }
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::SEPlay { file, wait_time } => {
+                            if !file.is_empty() {
+                                async_se_files.push(file);
+                            }
+                            if wait_time > 0 {
+                                let dur = decode_nexas_time(wait_time).0;
+                                if dur > 0.0 {
+                                    track.timer_ms = dur;
+                                    break;
+                                }
+                            }
+                        }
+                        AsyncTaskStep::Sleep { time } => {
+                            let dur = decode_nexas_time(time).0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::SleepRandom { min_time, max_time } => {
+                            let lo = min_time.min(max_time).max(0) as u64;
+                            let hi = min_time.max(max_time).max(0) as u64;
+                            let span = (hi - lo + 1).max(1);
+                            let picked = lo + (Self::next_rand_u64(&mut self.rng_state) % span);
+                            let dur = (picked as f32) * 10.0;
+                            if dur > 0.0 {
+                                track.timer_ms = dur;
+                                break;
+                            }
+                        }
+                        AsyncTaskStep::Jump { target_idx, max_loops } => {
+                            let jump_pc = track.pc - 1;
+                            let count = track.jump_counts.entry(jump_pc).or_insert(0);
+                            if max_loops < 0 || *count < max_loops {
+                                *count += 1;
+                                track.pc = target_idx.min(track.steps.len());
+                            }
+                        }
+                        AsyncTaskStep::Stop => {
+                            track.running = false;
+                            track.finished = true;
+                            break;
+                        }
+                        AsyncTaskStep::Delete => {
+                            track.running = false;
+                            track.finished = true;
+                            should_del = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if should_del {
+                async_del_objs.push((id, video_key(obj.plane_id, obj.id)));
+            }
+        }
+        for (key, vk) in async_del_objs {
+            self.videos.stop(vk);
+            self.objects.remove(&key);
+        }
+        for se_file in async_se_files {
+            if let Some(dec) = self.load_decoded_audio(&se_file) {
+                if let Ok(mut a) = self.audio.lock() {
+                    a.play_se_oneshot(dec, 100, 0, 100);
+                }
+            }
         }
 
         // Tick all active video decoders (respecting OBJATTR_BG_MOVIE when overlay menu is open)
         let mut bg_movie_ids = HashSet::new();
         let mut user_paused_ids = HashSet::new();
         let mut del_finished_movies = Vec::new();
-        for (&id, obj) in &self.objects {
+        for (&key, obj) in &self.objects {
             if let ObjectKind::Movie {
                 looping, paused, ..
             } = &obj.kind
             {
+                let vk = video_key(obj.plane_id, obj.id);
                 if (obj.attr & OBJATTR_BG_MOVIE) != 0 {
-                    bg_movie_ids.insert(id);
+                    bg_movie_ids.insert(vk);
                 }
                 if *paused {
-                    user_paused_ids.insert(id);
+                    user_paused_ids.insert(vk);
                 }
                 if !*looping
                     && (obj.attr & OBJATTR_ANIMEENDDELETE) != 0
-                    && self.videos.is_finished(id)
+                    && self.videos.is_finished(vk)
                 {
-                    del_finished_movies.push(id);
+                    del_finished_movies.push((key, vk));
                 }
             }
         }
@@ -1124,9 +1536,9 @@ impl NexasVm {
             &bg_movie_ids,
             &user_paused_ids,
         );
-        for id in del_finished_movies {
-            self.videos.stop(id);
-            self.objects.remove(&id);
+        for (key, vk) in del_finished_movies {
+            self.videos.stop(vk);
+            self.objects.remove(&key);
         }
 
         // Tick particle object groups (SetObjectGroup: Sakura.spm, rain, snow, etc.)
@@ -1264,7 +1676,7 @@ impl NexasVm {
         self.transition = ScreenTransition::default();
     }
 
-    fn is_object_animating(&self, id: i32) -> bool {
+    fn is_object_animating(&self, plane_id: i32, id: i32) -> bool {
         let check = |o: &SceneObject| {
             o.x.is_active()
                 || o.y.is_active()
@@ -1278,13 +1690,16 @@ impl NexasVm {
                 || o.shake.active
         };
         if id < 0 {
-            self.objects.values().any(check)
+            self.objects
+                .values()
+                .filter(|o| plane_id < 0 || o.plane_id == plane_id)
+                .any(check)
         } else {
-            self.objects.get(&id).is_some_and(check)
+            self.objects.get(&pk(plane_id, id)).is_some_and(check)
         }
     }
 
-    fn finish_object_anims(&mut self, id: i32) {
+    fn finish_object_anims(&mut self, plane_id: i32, id: i32) {
         let finish_one = |o: &mut SceneObject| {
             o.x.finish();
             o.y.finish();
@@ -1309,14 +1724,16 @@ impl NexasVm {
         };
         if id < 0 {
             for o in self.objects.values_mut() {
-                finish_one(o);
+                if plane_id < 0 || o.plane_id == plane_id {
+                    finish_one(o);
+                }
             }
-        } else if let Some(o) = self.objects.get_mut(&id) {
+        } else if let Some(o) = self.objects.get_mut(&pk(plane_id, id)) {
             finish_one(o);
         }
     }
 
-    fn is_stand_animating(&self, pos: i32) -> bool {
+    fn is_stand_animating(&self, plane_id: i32, pos: i32) -> bool {
         let check = |s: &StandState| {
             s.move_x.is_active()
                 || s.move_y.is_active()
@@ -1329,13 +1746,16 @@ impl NexasVm {
                 || s.shake.active
         };
         if pos < 0 {
-            self.stands.values().any(check)
+            self.stands
+                .values()
+                .filter(|s| plane_id < 0 || s.plane_id == plane_id)
+                .any(check)
         } else {
-            self.stands.get(&pos).is_some_and(check)
+            self.stands.get(&pk(plane_id, pos)).is_some_and(check)
         }
     }
 
-    fn finish_stand_anims(&mut self, pos: i32) {
+    fn finish_stand_anims(&mut self, plane_id: i32, pos: i32) {
         let finish_one = |s: &mut StandState| {
             s.move_x.finish();
             s.move_y.finish();
@@ -1351,9 +1771,11 @@ impl NexasVm {
         };
         if pos < 0 {
             for s in self.stands.values_mut() {
-                finish_one(s);
+                if plane_id < 0 || s.plane_id == plane_id {
+                    finish_one(s);
+                }
             }
-        } else if let Some(s) = self.stands.get_mut(&pos) {
+        } else if let Some(s) = self.stands.get_mut(&pk(plane_id, pos)) {
             finish_one(s);
         }
     }
@@ -1363,16 +1785,25 @@ impl NexasVm {
         self.effects.fade_level.finish();
         self.effects.flash_level.finish();
         self.effects.sepia.finish();
-        self.effects.scroll_x.finish();
-        self.effects.scroll_y.finish();
         self.effects.zoom_x.finish();
         self.effects.zoom_y.finish();
         self.effects.zoom_cx.finish();
         self.effects.zoom_cy.finish();
         self.effects.rotate.finish();
         self.effects.shake.stop();
-        self.finish_object_anims(-1);
-        self.finish_stand_anims(-1);
+        for p in self.planes.values_mut() {
+            p.move_x.finish();
+            p.move_y.finish();
+            p.plane_x.finish();
+            p.plane_y.finish();
+            p.scroll_x.finish();
+            p.scroll_y.finish();
+            p.zoom_x.finish();
+            p.zoom_y.finish();
+            p.fade_param.finish();
+        }
+        self.finish_object_anims(-1, -1);
+        self.finish_stand_anims(-1, -1);
         self.clear_waits();
     }
 
@@ -1477,7 +1908,8 @@ impl NexasVm {
                 if hit >= 0 {
                     let se_disabled = self
                         .objects
-                        .get(&hit)
+                        .get(&pk(self.cur_plane, hit))
+                        .or_else(|| self.objects.values().find(|o| o.id == hit))
                         .is_some_and(|o| (o.disable_se_mask & DISABLE_SYSTEMSE_CURSOR) != 0);
                     if !se_disabled {
                         self.play_system_se(SYSTEMSE_CURSOR);
@@ -1509,7 +1941,26 @@ impl NexasVm {
             return;
         }
 
-        // 1c. Handle WaitMovieObject click skip, or WaitSE click skip when a foreground MovieObject is playing
+        // 1c. Handle DisableInput(skipBank, 1) BEFORE raw WaitMovieObject/WaitSE skip so
+        // Opening sequences wrapped in DisableInput(skipBank, 1) jump cleanly to the script's cleanup bank.
+        if !self.input_enabled {
+            if self.input_skip_bank >= 0 {
+                let skip_bank = self.input_skip_bank;
+                self.input_skip_bank = -1;
+                self.input_enabled = true;
+                self.clear_waits();
+                self.finish_all_animations();
+                if let Some(sc) = self.scripts.get(&to_lower_ascii(&self.cur_script_name)).cloned()
+                {
+                    self.cur_user_func = None;
+                    self.call_stack.clear();
+                    self.jump_to_bank(&sc.main, skip_bank, &[]);
+                }
+            }
+            return;
+        }
+
+        // 2. Handle WaitMovieObject click skip, or WaitSE click skip when a foreground MovieObject is playing
         if self.wait_movie_obj_id != -2 && self.wait_movie_can_skip {
             self.wait_movie_obj_id = -2;
             self.wait_movie_can_skip = false;
@@ -1521,23 +1972,6 @@ impl NexasVm {
             self.wait_se_can_skip = false;
             if let Ok(mut a) = self.audio.lock() {
                 a.stop_se(ch);
-            }
-            return;
-        }
-
-        // 2. Handle DisableInput(skipBank, 1) during title intro animation.
-        if !self.input_enabled {
-            if self.input_skip_bank >= 0 {
-                let skip_bank = self.input_skip_bank;
-                self.input_skip_bank = -1;
-                self.input_enabled = true;
-                self.finish_all_animations();
-                if let Some(sc) = self.scripts.get(&to_lower_ascii(&self.cur_script_name)).cloned()
-                {
-                    self.cur_user_func = None;
-                    self.call_stack.clear();
-                    self.jump_to_bank(&sc.main, skip_bank, &[]);
-                }
             }
             return;
         }
@@ -1585,7 +2019,8 @@ impl NexasVm {
             if hit >= 0 {
                 let se_disabled = self
                     .objects
-                    .get(&hit)
+                    .get(&pk(self.cur_plane, hit))
+                    .or_else(|| self.objects.values().find(|o| o.id == hit))
                     .is_some_and(|o| (o.disable_se_mask & DISABLE_SYSTEMSE_SELECT) != 0);
                 if !se_disabled {
                     self.play_system_se(SYSTEMSE_SELECT);
@@ -1646,6 +2081,7 @@ impl NexasVm {
             self.skip_mode = false;
             if self.message.mid_wait_click {
                 self.message.mid_wait_click = false;
+                self.message.mid_wait_is_page = false;
                 self.message.pause_timer_ms = 0.0;
                 self.process_message_inline_events(false);
                 return;
@@ -1659,7 +2095,7 @@ impl NexasVm {
                 // For backlog-only dummy messages (e.g. LIME phonechat after DelWindow with @d),
                 // settle any in-flight bubble move/fade tween cleanly before advancing to the next bubble.
                 if !self.message.window_open && self.message.parsed.has_d_tag {
-                    self.finish_object_anims(-1);
+                    self.finish_object_anims(-1, -1);
                 }
                 self.message.waiting_click = false;
                 self.message.windowless_active = false;
@@ -1791,6 +2227,23 @@ impl NexasVm {
                 self.exit_extra_mode();
                 return;
             }
+            OverlayState::ProduceMenu {
+                produce_id,
+                selected_item,
+                selected_touch,
+                picking_touch,
+            } => {
+                if picking_touch {
+                    self.play_system_se(SYSTEMSE_CANCEL);
+                    self.overlay = OverlayState::ProduceMenu {
+                        produce_id,
+                        selected_item,
+                        selected_touch,
+                        picking_touch: false,
+                    };
+                }
+                return;
+            }
             OverlayState::None => {}
             _ => {
                 self.play_system_se(SYSTEMSE_CANCEL);
@@ -1804,6 +2257,23 @@ impl NexasVm {
             if self.fullscreen_movie.can_skip {
                 self.videos.stop_fullscreen();
                 self.fullscreen_movie.active = false;
+            }
+            return;
+        }
+
+        if !self.input_enabled {
+            if self.input_skip_bank >= 0 {
+                let skip_bank = self.input_skip_bank;
+                self.input_skip_bank = -1;
+                self.input_enabled = true;
+                self.clear_waits();
+                self.finish_all_animations();
+                if let Some(sc) = self.scripts.get(&to_lower_ascii(&self.cur_script_name)).cloned()
+                {
+                    self.cur_user_func = None;
+                    self.call_stack.clear();
+                    self.jump_to_bank(&sc.main, skip_bank, &[]);
+                }
             }
             return;
         }
@@ -1830,7 +2300,7 @@ impl NexasVm {
             return;
         }
 
-        if !self.input_enabled || self.is_movie_blocking() {
+        if self.is_movie_blocking() {
             return;
         }
 
@@ -1992,15 +2462,35 @@ impl NexasVm {
                 }
             }
             ObjectKind::Movie { .. } => {
-                let (mw, mh) = self.videos.dimensions(obj.id);
+                let (mw, mh) = self.videos.dimensions(video_key(obj.plane_id, obj.id));
                 let w = if mw > 0 { mw as f32 } else { self.db.screen_width as f32 };
                 let h = if mh > 0 { mh as f32 } else { self.db.screen_height as f32 };
                 (0.0, 0.0, w, h)
             }
         };
 
-        let ax = obj.act_x() + obj.origin_x;
-        let ay = obj.act_y() + obj.origin_y;
+        let (pl_x, pl_y, sx, sy) = self
+            .planes
+            .get(&obj.plane_id)
+            .map(|p| {
+                (
+                    p.plane_x.value(),
+                    p.plane_y.value(),
+                    p.scroll_x.value(),
+                    p.scroll_y.value(),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let no_link = (obj.attr & OBJATTR_NOLINKPLANE) != 0;
+        let no_scroll = (obj.attr & OBJATTR_NOSCROLL) != 0;
+        let ax = obj.act_x()
+            + obj.origin_x
+            + if no_link { 0.0 } else { pl_x }
+            - if no_scroll { 0.0 } else { sx };
+        let ay = obj.act_y()
+            + obj.origin_y
+            + if no_link { 0.0 } else { pl_y }
+            - if no_scroll { 0.0 } else { sy };
         let zx = (obj.zoom_x.value() / 100.0).max(0.01);
         let zy = (obj.zoom_y.value() / 100.0).max(0.01);
         let is_anime = matches!(obj.kind, ObjectKind::Anime { .. });
@@ -2026,10 +2516,13 @@ impl NexasVm {
         (left.min(right), top.min(bottom), (right - left).abs(), (bottom - top).abs())
     }
 
-    /// Hit-test active ButtonObjects (higher ID wins; uses per-layer rects for multi-layer Anime SPMs.).
+    /// Hit-test active ButtonObjects (higher plane / ID wins; uses per-layer rects for multi-layer Anime SPMs.).
     pub fn hit_test_button_object(&self, vx: f32, vy: f32, metrics: &mut dyn AssetMetrics) -> i32 {
-        for (&id, obj) in self.objects.iter().rev() {
+        for obj in self.objects.values().rev() {
             if !obj.is_button || !obj.button_selectable || obj.hidden {
+                continue;
+            }
+            if !self.planes.get(&obj.plane_id).is_some_and(|p| p.visible) {
                 continue;
             }
             if let ObjectKind::Anime {
@@ -2041,8 +2534,28 @@ impl NexasVm {
             {
                 let rects = metrics.spm_layer_rects(spm, *anim_no, *pat_override);
                 if !rects.is_empty() {
-                    let ax = obj.act_x() - obj.origin_x;
-                    let ay = obj.act_y() - obj.origin_y;
+                    let (pl_x, pl_y, sx, sy) = self
+                        .planes
+                        .get(&obj.plane_id)
+                        .map(|p| {
+                            (
+                                p.plane_x.value(),
+                                p.plane_y.value(),
+                                p.scroll_x.value(),
+                                p.scroll_y.value(),
+                            )
+                        })
+                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                    let no_link = (obj.attr & OBJATTR_NOLINKPLANE) != 0;
+                    let no_scroll = (obj.attr & OBJATTR_NOSCROLL) != 0;
+                    let ax = obj.act_x()
+                        + obj.origin_x
+                        + if no_link { 0.0 } else { pl_x }
+                        - if no_scroll { 0.0 } else { sx };
+                    let ay = obj.act_y()
+                        + obj.origin_y
+                        + if no_link { 0.0 } else { pl_y }
+                        - if no_scroll { 0.0 } else { sy };
                     let zx = (obj.zoom_x.value() / 100.0).max(0.01);
                     let zy = (obj.zoom_y.value() / 100.0).max(0.01);
                     let cx = if obj.has_custom_zoom_center { obj.zoom_cx } else { 0.0 };
@@ -2055,7 +2568,7 @@ impl NexasVm {
                         let (x0, x1) = (l.min(r), l.max(r));
                         let (y0, y1) = (t.min(bot), t.max(bot));
                         if vx >= x0 && vx <= x1 && vy >= y0 && vy <= y1 {
-                            return id;
+                            return obj.id;
                         }
                     }
                     continue;
@@ -2075,7 +2588,7 @@ impl NexasVm {
                         }
                     }
                 }
-                return id;
+                return obj.id;
             }
         }
         -1
@@ -2994,6 +3507,40 @@ impl NexasVm {
             );
         }
 
+        // Append native language buttons from buttonlanguage.dat (Config/buttonlanguage.def)
+        for (li, bl) in ui.button_language.iter().enumerate() {
+            if bl.config_tab != tab as i32 {
+                continue;
+            }
+            let cur_lang = if bl.slt_type == 0 {
+                cfg.ui_language.max(1)
+            } else {
+                cfg.script_language.max(1)
+            };
+            let active = cur_lang == bl.lang_id;
+            let as_btn = nexas_assets::UiButtonDef {
+                x: bl.x,
+                y: bl.y,
+                slider_width: bl.slider_width,
+                anim_normal: bl.anim_normal,
+                anim_off: bl.anim_off,
+                anim_cursor: bl.anim_cursor,
+                help: bl.help.clone(),
+            };
+            push_btn!(
+                &mut out,
+                &as_btn,
+                format!("blang_{li}"),
+                ConfigControlKind::Language {
+                    slt_type: bl.slt_type,
+                    lang_id: bl.lang_id,
+                },
+                active,
+                0.0,
+                false
+            );
+        }
+
         out
     }
 
@@ -3056,6 +3603,20 @@ impl NexasVm {
                 self.play_system_se(SYSTEMSE_SELECT);
                 self.persistent.system_flags.insert(sys_flg, flg_val);
                 self.saves.save_global(&self.persistent);
+            }
+            ConfigControlKind::Language { slt_type, lang_id } => {
+                self.play_system_se(SYSTEMSE_SELECT);
+                let lid = lang_id.max(1);
+                if slt_type == 0 {
+                    if self.persistent.config.ui_language != lid {
+                        self.persistent.config.ui_language = lid;
+                        self.pending_ui_language_reload = Some(lid);
+                        self.saves.save_global(&self.persistent);
+                    }
+                } else {
+                    self.persistent.config.script_language = lid;
+                    self.saves.save_global(&self.persistent);
+                }
             }
             ConfigControlKind::TestButton { test_idx } => {
                 match test_idx {
@@ -3753,7 +4314,7 @@ impl NexasVm {
                 break;
             }
             match kind {
-                MsgTokenKind::Text | MsgTokenKind::Ruby | MsgTokenKind::Newline | MsgTokenKind::BoldToggle | MsgTokenKind::PageBreak => {
+                MsgTokenKind::Text | MsgTokenKind::Ruby | MsgTokenKind::Newline | MsgTokenKind::BoldToggle => {
                     char_cursor += tok_chars;
                     idx += 1;
                 }
@@ -3767,11 +4328,12 @@ impl NexasVm {
                         break;
                     }
                 }
-                MsgTokenKind::WaitClick => {
+                MsgTokenKind::WaitClick | MsgTokenKind::PageBreak => {
                     self.message.next_event_token_idx = idx + 1;
                     idx += 1;
                     if !flush_all && !self.message.instant_reveal_active {
                         self.message.mid_wait_click = true;
+                        self.message.mid_wait_is_page = kind == MsgTokenKind::PageBreak;
                         self.message.revealed_chars = char_cursor as f32;
                         break;
                     }
@@ -5890,6 +6452,67 @@ impl NexasVm {
                     }
                 }
             }
+            OverlayState::ProduceMenu {
+                produce_id,
+                selected_item,
+                selected_touch,
+                picking_touch,
+            } => {
+                let scale = (sw / 1920.0).max(0.5);
+                let px_x = sw * 0.48;
+                let px_y = sh * 0.34;
+                let card_w = 248.0 * scale;
+                let card_h = 260.0 * scale;
+                let gap = 22.0 * scale;
+
+                let has_touch = self
+                    .db
+                    .produce_touch_items
+                    .get(produce_id)
+                    .is_some_and(|arr| arr.iter().any(|c| !c.label.is_empty() || c.item_idx > 0));
+
+                for ci in 0..3usize {
+                    let cx = px_x + ci as f32 * (card_w + gap);
+                    let cy = px_y;
+                    if vx >= cx && vx <= cx + card_w && vy >= cy && vy <= cy + card_h {
+                        self.play_system_se(SYSTEMSE_CURSOR);
+                        if picking_touch {
+                            self.overlay = OverlayState::ProduceMenu {
+                                produce_id,
+                                selected_item,
+                                selected_touch: ci,
+                                picking_touch: true,
+                            };
+                        } else {
+                            self.overlay = OverlayState::ProduceMenu {
+                                produce_id,
+                                selected_item: ci,
+                                selected_touch,
+                                picking_touch: false,
+                            };
+                        }
+                        return;
+                    }
+                }
+
+                let ok_x = px_x + 2.0 * (card_w + gap);
+                let ok_y = px_y + card_h + 44.0 * scale;
+                let ok_w = card_w;
+                let ok_h = 110.0 * scale;
+                if vx >= ok_x && vx <= ok_x + ok_w && vy >= ok_y && vy <= ok_y + ok_h {
+                    self.play_system_se(SYSTEMSE_SELECT);
+                    if !picking_touch && has_touch {
+                        self.overlay = OverlayState::ProduceMenu {
+                            produce_id,
+                            selected_item,
+                            selected_touch: 0,
+                            picking_touch: true,
+                        };
+                    } else {
+                        self.commit_produce_selection(produce_id, selected_item, selected_touch, has_touch);
+                    }
+                }
+            }
             OverlayState::None => {}
         }
     }
@@ -6131,7 +6754,7 @@ impl NexasVm {
         self.videos.stop_all();
         self.fullscreen_movie.active = false;
         self.objects = sn.objects;
-        for (&id, obj) in &self.objects {
+        for obj in self.objects.values() {
             if let ObjectKind::Movie {
                 file,
                 volume,
@@ -6141,7 +6764,7 @@ impl NexasVm {
             {
                 if let Some(loc) = self.vfs.locate_movie(file) {
                     self.videos.play_object(
-                        id,
+                        video_key(obj.plane_id, obj.id),
                         loc,
                         Arc::clone(&self.audio),
                         *looping,
@@ -6494,7 +7117,7 @@ impl NexasVm {
     }
 
     // -------------------------------------------------------------------------
-    // Bytecode Execution (All 39 NeXAS Opcodes)
+    // Bytecode Execution (All 74 NeXAS Opcodes)
     // -------------------------------------------------------------------------
 
     fn run_init_code(
@@ -6555,32 +7178,42 @@ impl NexasVm {
                 self.val_is_str = false;
             }
             4 => {
-                let r_int = self.val_int;
-                let r_str = self.val_str.clone();
-                let r_is_str = self.val_is_str;
-                let s = self.resolve_reg_str(r_int, &r_str, r_is_str, strs);
-                self.eval_stack.push(StackVal {
-                    int_val: self.val_int,
-                    str_val: s,
-                    is_str: self.val_is_str,
-                });
+                if arg == 1 {
+                    let (r_int, r_str, r_is_str) = (self.tmp_int, self.tmp_str.clone(), self.tmp_is_str);
+                    let s = self.resolve_reg_str(r_int, &r_str, r_is_str, strs);
+                    self.eval_stack.push(StackVal {
+                        int_val: self.tmp_int,
+                        str_val: s,
+                        is_str: self.tmp_is_str,
+                        is_relative: false,
+                    });
+                } else {
+                    let (r_int, r_str, r_is_str) = (self.val_int, self.val_str.clone(), self.val_is_str);
+                    let s = self.resolve_reg_str(r_int, &r_str, r_is_str, strs);
+                    self.eval_stack.push(StackVal {
+                        int_val: self.val_int,
+                        str_val: s,
+                        is_str: self.val_is_str,
+                        is_relative: false,
+                    });
+                }
             }
             5 => {
                 if arg == 1 {
-                    let r_int = self.val_int;
-                    let r_str = self.val_str.clone();
-                    let r_is_str = self.val_is_str;
+                    let (r_int, r_str, r_is_str) = (self.val_int, self.val_str.clone(), self.val_is_str);
                     let s = self.resolve_reg_str(r_int, &r_str, r_is_str, strs);
                     self.param_stack.push(StackVal {
                         int_val: 0,
                         str_val: s,
                         is_str: true,
+                        is_relative: false,
                     });
                 } else {
                     self.param_stack.push(StackVal {
                         int_val: self.val_int,
                         str_val: String::new(),
                         is_str: false,
+                        is_relative: false,
                     });
                 }
             }
@@ -6601,7 +7234,24 @@ impl NexasVm {
                 let raw_id = arg & 0xFFFF;
                 let mut args = vec![StackVal::default(); argc];
                 for i in (0..argc).rev() {
-                    if let Some(v) = self.param_stack.pop() {
+                    let p_key = self.param_stack.len();
+                    let min_c = self.param_min_clamps.remove(&p_key);
+                    let max_c = self.param_max_clamps.remove(&p_key);
+                    let is_rel = self.param_is_relative.remove(&p_key).unwrap_or(false);
+                    if let Some(mut v) = self.param_stack.pop() {
+                        if !v.is_str {
+                            if let Some(mn) = min_c {
+                                if v.int_val < mn {
+                                    v.int_val = mn;
+                                }
+                            }
+                            if let Some(mx) = max_c {
+                                if v.int_val > mx {
+                                    v.int_val = mx;
+                                }
+                            }
+                            v.is_relative = is_rel;
+                        }
                         args[i] = v;
                     }
                 }
@@ -6703,6 +7353,14 @@ impl NexasVm {
                 self.val_int = self.tmp_int & self.val_int;
                 self.val_is_str = false;
             }
+            19 => {
+                self.val_int = self.tmp_int ^ self.val_int;
+                self.val_is_str = false;
+            }
+            20 => {
+                self.val_int = !self.val_int;
+                self.val_is_str = false;
+            }
             21 => {
                 self.val_int = i32::from(self.tmp_int >= self.val_int);
                 self.val_is_str = false;
@@ -6752,61 +7410,94 @@ impl NexasVm {
                 }
             }
             34 => {
-                let v = self.get_int_var(arg).wrapping_add(1);
-                self.set_int_var(arg, v);
+                let idx = if arg == -1 { self.val_int } else { arg };
+                let v = self.get_int_var(idx).wrapping_add(1);
+                self.set_int_var(idx, v);
             }
             35 => {
-                let v = self.get_int_var(arg).wrapping_sub(1);
-                self.set_int_var(arg, v);
+                let idx = if arg == -1 { self.val_int } else { arg };
+                let v = self.get_int_var(idx).wrapping_sub(1);
+                self.set_int_var(idx, v);
             }
             43 => {
                 self.val_int = i32::from(self.val_int == 0);
                 self.val_is_str = false;
             }
+            45 => {
+                self.val_int = self.tmp_int.wrapping_shr((self.val_int & 31) as u32);
+                self.val_is_str = false;
+            }
+            46 => {
+                self.val_int = self.tmp_int.wrapping_shl((self.val_int & 31) as u32);
+                self.val_is_str = false;
+            }
+            47 => {
+                self.val_int = ((self.tmp_int as u32).wrapping_shr((self.val_int & 31) as u32)) as i32;
+                self.val_is_str = false;
+            }
             48 => {
-                if (arg as u32 & 0x8000_0000) != 0 {
-                    let mut s = self.get_str_var(arg);
-                    let (vi, vs, vis) = (self.val_int, self.val_str.clone(), self.val_is_str);
-                    let rhs = self.resolve_reg_str(vi, &vs, vis, strs);
+                let (idx, use_tmp) = if arg == -1 { (self.val_int, true) } else { (arg, false) };
+                if (idx as u32 & 0x8000_0000) != 0 {
+                    let mut s = self.get_str_var(idx);
+                    let rhs = if use_tmp {
+                        let (ti, ts, tis) = (self.tmp_int, self.tmp_str.clone(), self.tmp_is_str);
+                        self.resolve_reg_str(ti, &ts, tis, strs)
+                    } else {
+                        let (vi, vs, vis) = (self.val_int, self.val_str.clone(), self.val_is_str);
+                        self.resolve_reg_str(vi, &vs, vis, strs)
+                    };
                     s.push_str(&rhs);
-                    self.set_str_var(arg, s.clone());
+                    self.set_str_var(idx, s.clone());
                     self.val_str = s;
                     self.val_is_str = true;
                 } else {
-                    let nv = self.get_int_var(arg).wrapping_add(self.val_int);
-                    self.set_int_var(arg, nv);
+                    let rhs = if use_tmp { self.tmp_int } else { self.val_int };
+                    let nv = self.get_int_var(idx).wrapping_add(rhs);
+                    self.set_int_var(idx, nv);
                     self.val_int = nv;
                     self.val_is_str = false;
                 }
             }
-            49 => {
-                let nv = self.get_int_var(arg).wrapping_sub(self.val_int);
-                self.set_int_var(arg, nv);
-                self.val_int = nv;
-                self.val_is_str = false;
-            }
-            50 => {
-                let nv = self.get_int_var(arg).wrapping_mul(self.val_int);
-                self.set_int_var(arg, nv);
-                self.val_int = nv;
-                self.val_is_str = false;
-            }
-            51 => {
-                let nv = if self.val_int != 0 {
-                    self.get_int_var(arg).wrapping_div(self.val_int)
+            49..=58 => {
+                let (idx, rhs) = if arg == -1 {
+                    (self.val_int, self.tmp_int)
                 } else {
-                    0
+                    (arg, self.val_int)
                 };
-                self.set_int_var(arg, nv);
+                let lhs = self.get_int_var(idx);
+                let nv = match op {
+                    49 => lhs.wrapping_sub(rhs),
+                    50 => lhs.wrapping_mul(rhs),
+                    51 => if rhs != 0 { lhs.wrapping_div(rhs) } else { 0 },
+                    52 => if rhs != 0 { lhs.wrapping_rem(rhs) } else { 0 },
+                    53 => lhs | rhs,
+                    54 => lhs & rhs,
+                    55 => lhs ^ rhs,
+                    56 => lhs.wrapping_shr((rhs & 31) as u32),
+                    57 => lhs.wrapping_shl((rhs & 31) as u32),
+                    58 => ((lhs as u32).wrapping_shr((rhs & 31) as u32)) as i32,
+                    _ => lhs,
+                };
+                self.set_int_var(idx, nv);
                 self.val_int = nv;
                 self.val_is_str = false;
             }
             63 => {
-                self.val_str = self.val_int.to_string();
-                self.val_is_str = true;
+                if arg == 1 {
+                    self.tmp_str = self.tmp_int.to_string();
+                    self.tmp_is_str = true;
+                } else {
+                    self.val_str = self.val_int.to_string();
+                    self.val_is_str = true;
+                }
             }
             64 => {
                 if !in_init {
+                    if arg != 0 {
+                        let (vi, vs, vis) = (self.val_int, self.val_str.clone(), self.val_is_str);
+                        self.val_str = self.resolve_reg_str(vi, &vs, vis, strs);
+                        self.val_is_str = true;
+                    }
                     self.return_from_frame(true);
                 }
             }
@@ -6823,20 +7514,32 @@ impl NexasVm {
                     self.pc = (arg + 1).max(0) as usize;
                 }
             }
-            71 => {
-                if let Some(top) = self.param_stack.last_mut() {
-                    if !top.is_str && top.int_val < self.val_int {
-                        top.int_val = self.val_int;
-                    }
+            68 => {
+                if arg == 1 {
+                    let (ti, ts, tis) = (self.tmp_int, self.tmp_str.clone(), self.tmp_is_str);
+                    let s = self.resolve_reg_str(ti, &ts, tis, strs);
+                    self.tmp_int = parse_c_int(&s);
+                    self.tmp_is_str = false;
+                } else {
+                    let (vi, vs, vis) = (self.val_int, self.val_str.clone(), self.val_is_str);
+                    let s = self.resolve_reg_str(vi, &vs, vis, strs);
+                    self.val_int = parse_c_int(&s);
+                    self.val_is_str = false;
                 }
+            }
+            71 => {
+                let key = self.param_stack.len();
+                self.param_min_clamps.insert(key, self.val_int);
             }
             72 => {
-                if let Some(top) = self.param_stack.last_mut() {
-                    if !top.is_str && top.int_val > self.val_int {
-                        top.int_val = self.val_int;
-                    }
-                }
+                let key = self.param_stack.len();
+                self.param_max_clamps.insert(key, self.val_int);
             }
+            73 => {
+                let key = self.param_stack.len();
+                self.param_is_relative.insert(key, self.val_int != 0);
+            }
+            // Verified NOOP slots in 69/73/74-opcode VM (1..3, 30..33, 36..42, 59..62, 69..70)
             _ => {}
         }
     }
@@ -7029,6 +7732,14 @@ impl NexasVm {
 
     fn invoke_builtin(&mut self, id: FuncId, args: &[StackVal], metrics: &mut dyn AssetMetrics) {
         let ai = |i: usize, def: i32| -> i32 { args.get(i).map(|v| v.int_val).unwrap_or(def) };
+        let is_rel = |i: usize| -> bool { args.get(i).is_some_and(|v| v.is_relative) };
+        let rel_val = |tw: &Tween, idx: usize, val: i32, task: i32| -> f32 {
+            if is_rel(idx) {
+                (if task != 0 { tw.final_target() } else { tw.value() }) + val as f32
+            } else {
+                val as f32
+            }
+        };
         let astr = |i: usize| -> String {
             args.get(i)
                 .map(|v| v.str_val.clone())
@@ -7051,8 +7762,20 @@ impl NexasVm {
             | FuncId::SetSaveTag | FuncId::SetSaveThumbnail | FuncId::ShellExecute
             | FuncId::ReserveNovelNewLine | FuncId::TipsMenu
             | FuncId::UnlockTrophy | FuncId::ResetTrophy
-            | FuncId::PermitVideoRecord | FuncId::ProhibitVideoRecord
-            | FuncId::SetLanguageConfigUI | FuncId::SetLanguageSaveScript => {}
+            | FuncId::PermitVideoRecord | FuncId::ProhibitVideoRecord => {}
+
+            FuncId::SetLanguageConfigUI => {
+                let lid = ai(0, 1).max(1);
+                if self.persistent.config.ui_language != lid {
+                    self.persistent.config.ui_language = lid;
+                    self.pending_ui_language_reload = Some(lid);
+                    self.saves.save_global(&self.persistent);
+                }
+            }
+            FuncId::SetLanguageSaveScript => {
+                self.persistent.config.script_language = ai(0, 1).max(1);
+                self.saves.save_global(&self.persistent);
+            }
 
             FuncId::EnableEffectSpeed => self.effect_speed_enabled = true,
             FuncId::DisableEffectSpeed => self.effect_speed_enabled = false,
@@ -7281,8 +8004,20 @@ impl NexasVm {
                 self.val_is_str = false;
             }
             FuncId::IsExistSave => {
-                let slot = ai(1, 0).max(0) as usize;
-                self.val_int = i32::from(self.saves.has_slot(slot));
+                // protdef.h:347: IsExistSave(save_no: -1=any, 0..=slot; save_type: 0=normal, 1=auto, 2=quick)
+                let save_no = ai(0, -1);
+                let save_type = ai(1, 0);
+                let (base, count) = match save_type {
+                    1 => (120usize, 24usize),
+                    2 => (144usize, 12usize),
+                    _ => (0usize, 120usize),
+                };
+                let exists = if save_no < 0 {
+                    (base..base + count).any(|s| self.saves.has_slot(s))
+                } else {
+                    self.saves.has_slot(base + save_no as usize)
+                };
+                self.val_int = i32::from(exists);
                 self.val_is_str = false;
             }
 
@@ -7396,11 +8131,13 @@ impl NexasVm {
             FuncId::SetMousePos => {
                 let nx = ai(0, NOCHANGEVALUE);
                 let ny = ai(1, NOCHANGEVALUE);
+                let rel_x = args.first().is_some_and(|v| v.is_relative);
+                let rel_y = args.get(1).is_some_and(|v| v.is_relative);
                 if nx != NOCHANGEVALUE {
-                    self.mouse_x = nx as f32;
+                    self.mouse_x = if rel_x { self.mouse_x + nx as f32 } else { nx as f32 };
                 }
                 if ny != NOCHANGEVALUE {
-                    self.mouse_y = ny as f32;
+                    self.mouse_y = if rel_y { self.mouse_y + ny as f32 } else { ny as f32 };
                 }
             }
             FuncId::GetMouseX => {
@@ -7673,11 +8410,7 @@ impl NexasVm {
             }
             FuncId::AddMessage => {
                 let more = astr(0);
-                let combined = format!("{}{}", self.message.raw_message, more);
-                let spk = self.message.raw_speaker.clone();
-                let cno = self.message.char_no;
-                let sno = self.message.stand_no;
-                self.set_message(cno, sno, spk, combined, false);
+                self.append_message(more);
             }
             FuncId::DelMessage => {
                 self.message.raw_speaker.clear();
@@ -7760,11 +8493,6 @@ impl NexasVm {
                     self.effects.rotate = Tween::constant(0.0);
                     self.effects.pinboke = Tween::constant(0.0);
                 }
-                if self.cur_plane == 0 && vis_no >= 0 {
-                    // Reset screen scroll when loading a new plane-0 visual (prevents stale scroll leaking)
-                    self.effects.scroll_x = Tween::constant(0.0);
-                    self.effects.scroll_y = Tween::constant(0.0);
-                }
                 let was_black = self.faded_out_black || self.effects.fade_level.value() <= 1.0;
                 let pl = self.planes.entry(self.cur_plane).or_default();
                 pl.visible = true;
@@ -7773,8 +8501,9 @@ impl NexasVm {
                 pl.filter_r = r;
                 pl.filter_g = g;
                 pl.filter_b = b;
-                pl.plane_x = Tween::constant(0.0);
-                pl.plane_y = Tween::constant(0.0);
+                // Preserve `plane_x` / `plane_y` set by MovePlane (e.g. AddPlanePattern calls MovePlane before SetVisual).
+                pl.scroll_x = Tween::constant(0.0);
+                pl.scroll_y = Tween::constant(0.0);
                 pl.fade_param = Tween::constant(100.0);
                 pl.fade_type = FADE_ALPHA;
                 if vis_no >= 0 {
@@ -7835,10 +8564,12 @@ impl NexasVm {
                 let (t, x, y, wait) = (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0));
                 let pl = self.planes.entry(self.cur_plane).or_default();
                 if x != NOCHANGEVALUE {
-                    pl.move_x.start_to(x as f32, t);
+                    let tx = rel_val(&pl.move_x, 1, x, 0);
+                    pl.move_x.start_to(tx, t);
                 }
                 if y != NOCHANGEVALUE {
-                    pl.move_y.start_to(y as f32, t);
+                    let ty = rel_val(&pl.move_y, 2, y, 0);
+                    pl.move_y.start_to(ty, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_visual_fx = true;
@@ -7855,16 +8586,18 @@ impl NexasVm {
                 );
                 let pl = self.planes.entry(self.cur_plane).or_default();
                 if cx != NOCHANGEVALUE {
-                    pl.zoom_cx = cx as f32;
+                    pl.zoom_cx = if is_rel(3) { pl.zoom_cx + cx as f32 } else { cx as f32 };
                 }
                 if cy != NOCHANGEVALUE {
-                    pl.zoom_cy = cy as f32;
+                    pl.zoom_cy = if is_rel(4) { pl.zoom_cy + cy as f32 } else { cy as f32 };
                 }
                 if zx != NOCHANGEVALUE {
-                    pl.zoom_x.start_to(zx as f32, t);
+                    let tzx = rel_val(&pl.zoom_x, 1, zx, 0);
+                    pl.zoom_x.start_to(tzx, t);
                 }
                 if zy != NOCHANGEVALUE {
-                    pl.zoom_y.start_to(zy as f32, t);
+                    let tzy = rel_val(&pl.zoom_y, 2, zy, 0);
+                    pl.zoom_y.start_to(tzy, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_visual_fx = true;
@@ -8301,16 +9034,20 @@ impl NexasVm {
                     ai(5, 0),
                 );
                 if zx != NOCHANGEVALUE {
-                    self.effects.zoom_x.start_to(zx as f32, t);
+                    let v = rel_val(&self.effects.zoom_x, 1, zx, 0);
+                    self.effects.zoom_x.start_to(v, t);
                 }
                 if zy != NOCHANGEVALUE {
-                    self.effects.zoom_y.start_to(zy as f32, t);
+                    let v = rel_val(&self.effects.zoom_y, 2, zy, 0);
+                    self.effects.zoom_y.start_to(v, t);
                 }
                 if cx != NOCHANGEVALUE {
-                    self.effects.zoom_cx.start_to(cx as f32, t);
+                    let v = rel_val(&self.effects.zoom_cx, 3, cx, 0);
+                    self.effects.zoom_cx.start_to(v, t);
                 }
                 if cy != NOCHANGEVALUE {
-                    self.effects.zoom_cy.start_to(cy as f32, t);
+                    let v = rel_val(&self.effects.zoom_cy, 4, cy, 0);
+                    self.effects.zoom_cy.start_to(v, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_zoom = true;
@@ -8319,8 +9056,10 @@ impl NexasVm {
             FuncId::View => {
                 let (t, z, wait) = (ai(0, 0), ai(1, 100), ai(2, 0));
                 if z != NOCHANGEVALUE {
-                    self.effects.zoom_x.start_to(z as f32, t);
-                    self.effects.zoom_y.start_to(z as f32, t);
+                    let vx = rel_val(&self.effects.zoom_x, 1, z, 0);
+                    let vy = rel_val(&self.effects.zoom_y, 1, z, 0);
+                    self.effects.zoom_x.start_to(vx, t);
+                    self.effects.zoom_y.start_to(vy, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_zoom = true;
@@ -8334,10 +9073,12 @@ impl NexasVm {
                     ai(3, 0),
                 );
                 if cx != NOCHANGEVALUE {
-                    self.effects.zoom_cx.start_to(cx as f32, t);
+                    let v = rel_val(&self.effects.zoom_cx, 1, cx, 0);
+                    self.effects.zoom_cx.start_to(v, t);
                 }
                 if cy != NOCHANGEVALUE {
-                    self.effects.zoom_cy.start_to(cy as f32, t);
+                    let v = rel_val(&self.effects.zoom_cy, 2, cy, 0);
+                    self.effects.zoom_cy.start_to(v, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_zoom = true;
@@ -8346,7 +9087,8 @@ impl NexasVm {
             FuncId::Rotate => {
                 let (t, deg, wait) = (ai(0, 0), ai(1, 0), ai(2, 0));
                 if deg != NOCHANGEVALUE {
-                    self.effects.rotate.start_to(deg as f32, t);
+                    let v = rel_val(&self.effects.rotate, 1, deg, 0);
+                    self.effects.rotate.start_to(v, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_rotate = true;
@@ -8354,11 +9096,14 @@ impl NexasVm {
             }
             FuncId::Scroll => {
                 let (t, sx, sy, wait) = (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0));
+                let pl = self.planes.entry(self.cur_plane).or_default();
                 if sx != NOCHANGEVALUE {
-                    self.effects.scroll_x.start_to(sx as f32, t);
+                    let v = rel_val(&pl.scroll_x, 1, sx, 0);
+                    pl.scroll_x.start_to(v, t);
                 }
                 if sy != NOCHANGEVALUE {
-                    self.effects.scroll_y.start_to(sy as f32, t);
+                    let v = rel_val(&pl.scroll_y, 2, sy, 0);
+                    pl.scroll_y.start_to(v, t);
                 }
                 if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
                     self.wait_scroll = true;
@@ -8402,7 +9147,11 @@ impl NexasVm {
                 }
             }
             FuncId::WaitScroll => {
-                if self.effects.scroll_x.is_active() || self.effects.scroll_y.is_active() {
+                if self
+                    .planes
+                    .values()
+                    .any(|p| p.scroll_x.is_active() || p.scroll_y.is_active())
+                {
                     self.wait_scroll = true;
                 }
             }
@@ -8421,13 +9170,20 @@ impl NexasVm {
                 }
             }
             FuncId::GetScrollX => {
-                // Return final target so relative camera moves (`GetScrollX() + 200` / `- 200`)
-                // never drift permanently if triggered while a previous Scroll tween is active.
-                self.val_int = self.effects.scroll_x.final_target().round() as i32;
+                // Return final target on cur_plane so relative moves (`GetScrollX() + 200`) stay exact.
+                self.val_int = self
+                    .planes
+                    .get(&self.cur_plane)
+                    .map(|p| p.scroll_x.final_target().round() as i32)
+                    .unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetScrollY => {
-                self.val_int = self.effects.scroll_y.final_target().round() as i32;
+                self.val_int = self
+                    .planes
+                    .get(&self.cur_plane)
+                    .map(|p| p.scroll_y.final_target().round() as i32)
+                    .unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::RasterX | FuncId::RasterY | FuncId::WaveX | FuncId::WaveY
@@ -8509,6 +9265,7 @@ impl NexasVm {
             }
             FuncId::DelStand | FuncId::DelStandEx => {
                 let slot = ai(0, self.db.default_stand_center_slot);
+                let cp = self.cur_plane;
                 let (move_dir, time, no_wait) = if id == FuncId::DelStand {
                     (ai(1, 0), ai(2, 20), ai(3, 0))
                 } else {
@@ -8517,33 +9274,23 @@ impl NexasVm {
                 let (dur, _) = decode_nexas_time(time);
                 if dur <= 0.0 || self.fast_forward_waits {
                     if slot < 0 {
-                        if self.cur_plane > 0 {
-                            let cp = self.cur_plane;
-                            self.stands.retain(|_, s| s.plane_id != cp);
-                        } else {
-                            self.stands.clear();
-                        }
+                        self.stands.retain(|_, s| s.plane_id != cp);
                     } else {
-                        self.stands.remove(&slot);
+                        self.stands.remove(&pk(cp, slot));
                     }
                 } else {
                     let slide = (self.db.screen_width as f32 * 0.065).clamp(64.0, 140.0);
-                    let targets: Vec<i32> = if slot < 0 {
-                        if self.cur_plane > 0 {
-                            let cp = self.cur_plane;
-                            self.stands
-                                .iter()
-                                .filter(|(_, s)| s.plane_id == cp)
-                                .map(|(&k, _)| k)
-                                .collect()
-                        } else {
-                            self.stands.keys().copied().collect()
-                        }
+                    let targets: Vec<SceneKey> = if slot < 0 {
+                        self.stands
+                            .iter()
+                            .filter(|(_, s)| s.plane_id == cp)
+                            .map(|(&k, _)| k)
+                            .collect()
                     } else {
-                        vec![slot]
+                        vec![pk(cp, slot)]
                     };
-                    for s in targets {
-                        if let Some(st) = self.stands.get_mut(&s) {
+                    for k in targets {
+                        if let Some(st) = self.stands.get_mut(&k) {
                             st.fade_param.start_to(0.0, time);
                             st.delete_on_fade_end = true;
                             let (tx, ty) = match move_dir {
@@ -8574,11 +9321,12 @@ impl NexasVm {
             }
             FuncId::ChangeStand => {
                 let (s1, s2, time, no_wait) = (ai(0, 0), ai(1, 0), ai(2, 50), ai(3, 0));
+                let cp = self.cur_plane;
                 let p1 = self.db.get_stand_pos(s1);
                 let p2 = self.db.get_stand_pos(s2);
                 let add_y = self.db.stand_add_y as f32;
-                let st1 = self.stands.remove(&s1);
-                let st2 = self.stands.remove(&s2);
+                let st1 = self.stands.remove(&pk(cp, s1));
+                let st2 = self.stands.remove(&pk(cp, s2));
                 if let Some(mut a) = st1 {
                     a.slot = s2;
                     a.base_x = p2.x as f32;
@@ -8589,7 +9337,7 @@ impl NexasVm {
                         a.move_y = Tween::constant((p1.y - p2.y) as f32);
                         a.move_y.start_to(0.0, time);
                     }
-                    self.stands.insert(s2, a);
+                    self.stands.insert(pk(cp, s2), a);
                 }
                 if let Some(mut b) = st2 {
                     b.slot = s1;
@@ -8601,7 +9349,7 @@ impl NexasVm {
                         b.move_y = Tween::constant((p2.y - p1.y) as f32);
                         b.move_y.start_to(0.0, time);
                     }
-                    self.stands.insert(s1, b);
+                    self.stands.insert(pk(cp, s1), b);
                 }
                 if no_wait == 0 && (time & 0xFFFF) > 0 {
                     self.wait_stand_pos = -1;
@@ -8610,12 +9358,14 @@ impl NexasVm {
             FuncId::MoveStand => {
                 let (slot, time, x, y, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     if x != NOCHANGEVALUE {
-                        if task != 0 { st.move_x.enqueue_to(x as f32, time); } else { st.move_x.start_to(x as f32, time); }
+                        let tx = rel_val(&st.move_x, 2, x, task);
+                        if task != 0 { st.move_x.enqueue_to(tx, time); } else { st.move_x.start_to(tx, time); }
                     }
                     if y != NOCHANGEVALUE {
-                        if task != 0 { st.move_y.enqueue_to(y as f32, time); } else { st.move_y.start_to(y as f32, time); }
+                        let ty = rel_val(&st.move_y, 3, y, task);
+                        if task != 0 { st.move_y.enqueue_to(ty, time); } else { st.move_y.start_to(ty, time); }
                     }
                     if wait != 0 {
                         self.wait_stand_pos = slot;
@@ -8625,12 +9375,14 @@ impl NexasVm {
             FuncId::MoveAddStand => {
                 let (slot, time, x, y, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     if x != NOCHANGEVALUE {
-                        if task != 0 { st.add_x.enqueue_to(x as f32, time); } else { st.add_x.start_to(x as f32, time); }
+                        let tx = rel_val(&st.add_x, 2, x, task);
+                        if task != 0 { st.add_x.enqueue_to(tx, time); } else { st.add_x.start_to(tx, time); }
                     }
                     if y != NOCHANGEVALUE {
-                        if task != 0 { st.add_y.enqueue_to(y as f32, time); } else { st.add_y.start_to(y as f32, time); }
+                        let ty = rel_val(&st.add_y, 3, y, task);
+                        if task != 0 { st.add_y.enqueue_to(ty, time); } else { st.add_y.start_to(ty, time); }
                     }
                     if wait != 0 {
                         self.wait_stand_pos = slot;
@@ -8640,47 +9392,55 @@ impl NexasVm {
             FuncId::ZoomStand | FuncId::ViewStand => {
                 let slot = ai(0, 0);
                 let time = ai(1, 0);
-                let (zx, zy, task) = if id == FuncId::ViewStand {
-                    (ai(2, 100), ai(2, 100), ai(3, 0))
+                let (zx, zy, zx_idx, zy_idx, task) = if id == FuncId::ViewStand {
+                    (ai(2, 100), ai(2, 100), 2usize, 2usize, ai(3, 0))
                 } else {
-                    (ai(2, 100), ai(3, 100), ai(4, 0))
+                    (ai(2, 100), ai(3, 100), 2usize, 3usize, ai(4, 0))
                 };
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     if zx != NOCHANGEVALUE {
-                        if task != 0 { st.zoom_x.enqueue_to(zx as f32, time); } else { st.zoom_x.start_to(zx as f32, time); }
+                        st.zoom_cycle_x.stop();
+                        let tzx = rel_val(&st.zoom_x, zx_idx, zx, task);
+                        if task != 0 { st.zoom_x.enqueue_to(tzx, time); } else { st.zoom_x.start_to(tzx, time); }
                     }
                     if zy != NOCHANGEVALUE {
-                        if task != 0 { st.zoom_y.enqueue_to(zy as f32, time); } else { st.zoom_y.start_to(zy as f32, time); }
+                        st.zoom_cycle_y.stop();
+                        let tzy = rel_val(&st.zoom_y, zy_idx, zy, task);
+                        if task != 0 { st.zoom_y.enqueue_to(tzy, time); } else { st.zoom_y.start_to(tzy, time); }
                     }
                 }
             }
             FuncId::ZoomCycleStand => {
-                let (slot, time, sx0, sx1, sy0, sy1) =
+                // protdef.h:2597: (pos, time, start_x, start_y, end_x, end_y, task=0)
+                let (slot, time, sx0, sy0, sx1, sy1) =
                     (ai(0, 0), ai(1, 0), ai(2, 100), ai(3, 100), ai(4, 100), ai(5, 100));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
+                    st.zoom_x = Tween::constant(sx0 as f32);
+                    st.zoom_y = Tween::constant(sy0 as f32);
                     st.zoom_cycle_x.start(time, sx0 as f32, sx1 as f32);
                     st.zoom_cycle_y.start(time, sy0 as f32, sy1 as f32);
                 }
             }
             FuncId::RotateStand => {
                 let (slot, time, deg, task) = (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     if deg != NOCHANGEVALUE {
                         st.rot_cycle.stop();
                         st.rotate_speed = 0.0;
-                        if task != 0 { st.rotate.enqueue_to(deg as f32, time); } else { st.rotate.start_to(deg as f32, time); }
+                        let td = rel_val(&st.rotate, 2, deg, task);
+                        if task != 0 { st.rotate.enqueue_to(td, time); } else { st.rotate.start_to(td, time); }
                     }
                 }
             }
             FuncId::RotateSpeedStand => {
-                if let Some(st) = self.stands.get_mut(&ai(0, 0)) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     st.rot_cycle.stop();
                     st.rotate_speed = ai(2, 0) as f32 * 0.6;
                 }
             }
             FuncId::RotateCycleStand => {
                 let (slot, time, start_deg, end_deg) = (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     st.rotate_speed = 0.0;
                     st.rot_cycle.start(time, start_deg as f32, end_deg as f32);
                 }
@@ -8688,12 +9448,14 @@ impl NexasVm {
             FuncId::TurnStand => {
                 let (slot, time, rx, ry, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     if rx != NOCHANGEVALUE {
-                        if task != 0 { st.turn_x.enqueue_to(rx as f32, time); } else { st.turn_x.start_to(rx as f32, time); }
+                        let trx = rel_val(&st.turn_x, 2, rx, task);
+                        if task != 0 { st.turn_x.enqueue_to(trx, time); } else { st.turn_x.start_to(trx, time); }
                     }
                     if ry != NOCHANGEVALUE {
-                        if task != 0 { st.turn_y.enqueue_to(ry as f32, time); } else { st.turn_y.start_to(ry as f32, time); }
+                        let try_ = rel_val(&st.turn_y, 3, ry, task);
+                        if task != 0 { st.turn_y.enqueue_to(try_, time); } else { st.turn_y.start_to(try_, time); }
                     }
                     if wait != 0 {
                         self.wait_stand_pos = slot;
@@ -8702,19 +9464,19 @@ impl NexasVm {
             }
             FuncId::RasterXStand | FuncId::WaveXStand => {
                 let slot = ai(0, 0);
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     st.raster_x.start(ai(1, 0), ai(2, 8), ai(3, 8), ai(4, 8));
                 }
             }
             FuncId::RasterYStand | FuncId::WaveYStand => {
                 let slot = ai(0, 0);
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     st.raster_y.start(ai(1, 0), ai(2, 8), ai(3, 8), ai(4, 8));
                 }
             }
             FuncId::ShakeStand => {
                 let slot = ai(0, 0);
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     st.shake.start(ai(1, 50), ai(2, 1), ai(3, 8), ai(4, 1));
                     if ai(6, 0) != 0 {
                         self.wait_stand_pos = slot;
@@ -8724,14 +9486,15 @@ impl NexasVm {
             FuncId::FadeStand => {
                 let slot = ai(0, 0);
                 let task = ai(4, 0);
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     let ft = ai(2, FADE_ALPHA);
                     let fp = ai(3, 100);
                     if ft != NOCHANGEVALUE {
                         st.fade_type = ft;
                     }
                     if fp != NOCHANGEVALUE {
-                        if task != 0 { st.fade_param.enqueue_to(fp as f32, ai(1, 50)); } else { st.fade_param.start_to(fp as f32, ai(1, 50)); }
+                        let tfp = rel_val(&st.fade_param, 3, fp, task);
+                        if task != 0 { st.fade_param.enqueue_to(tfp, ai(1, 50)); } else { st.fade_param.start_to(tfp, ai(1, 50)); }
                     }
                     if ai(5, 0) != 0 {
                         self.wait_stand_pos = slot;
@@ -8739,7 +9502,7 @@ impl NexasVm {
                 }
             }
             FuncId::ChangeFilterStand => {
-                if let Some(st) = self.stands.get_mut(&ai(0, 0)) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     st.filter = ai(1, FILTER_NORMAL);
                     st.filter_r = ai(2, 100);
                     st.filter_g = ai(3, 100);
@@ -8748,7 +9511,7 @@ impl NexasVm {
             }
             FuncId::BlinkStand => {
                 let (slot, time, start_v, end_v) = (ai(0, 0), ai(1, 0), ai(2, 100), ai(3, 100));
-                if let Some(st) = self.stands.get_mut(&slot) {
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
                     st.blink.start(time, start_v as f32, end_v as f32);
                 }
             }
@@ -8759,14 +9522,14 @@ impl NexasVm {
             | FuncId::WaitZoomStand | FuncId::WaitRotateStand | FuncId::WaitShakeStand
             | FuncId::WaitFadeStand => {
                 let slot = ai(0, -1);
-                if self.is_stand_animating(slot) {
+                if self.is_stand_animating(self.cur_plane, slot) {
                     self.wait_stand_pos = slot;
                 }
             }
             FuncId::GetStandNo => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .filter(|s| !s.delete_on_fade_end)
                     .map(|s| s.stand_no)
                     .unwrap_or(-1);
@@ -8786,16 +9549,10 @@ impl NexasVm {
                 };
                 self.val_is_str = false;
             }
-            // Stand coordinate queries matching Windows NeXAS VM behavior:
-            // - GetStandX/Y: base + final target move + add (used by CreateXStandList sorting).
-            // - GetStandActX/Y: sprite live position (base + move) + base + add, matching
-            //   `GetStandActX(pos) - GetStandX(pos) + GetStandMoveX(pos)` in effect scripts.
-            // - GetStandPosX/Y: slot anchor from standpos.dat.
-            // - GetStandMoveX/Y: target MoveStand offset.
             FuncId::GetStandX => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| (s.base_x + s.move_x.final_target() + s.add_x.final_target()).round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8803,7 +9560,7 @@ impl NexasVm {
             FuncId::GetStandY => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| (s.base_y + s.move_y.final_target() + s.add_y.final_target()).round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8819,7 +9576,7 @@ impl NexasVm {
             FuncId::GetStandActX => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| (s.base_x * 2.0 + s.move_x.value() + s.add_x.value()).round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8827,7 +9584,7 @@ impl NexasVm {
             FuncId::GetStandActY => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| (s.base_y * 2.0 + s.move_y.value() + s.add_y.value()).round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8835,7 +9592,7 @@ impl NexasVm {
             FuncId::GetStandMoveX => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| s.move_x.final_target().round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8843,7 +9600,7 @@ impl NexasVm {
             FuncId::GetStandMoveY => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| s.move_y.final_target().round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8851,7 +9608,7 @@ impl NexasVm {
             FuncId::GetStandWidth => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| metrics.spm_bounds(&s.spm_file, s.anim_no, s.pat_no).width())
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8859,7 +9616,7 @@ impl NexasVm {
             FuncId::GetStandHeight => {
                 self.val_int = self
                     .stands
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|s| metrics.spm_bounds(&s.spm_file, s.anim_no, s.pat_no).height())
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -8867,7 +9624,7 @@ impl NexasVm {
             FuncId::IsExistStand => {
                 self.val_int = i32::from(
                     self.stands
-                        .get(&ai(0, 0))
+                        .get(&pk(self.cur_plane, ai(0, 0)))
                         .is_some_and(|s| !s.delete_on_fade_end),
                 );
                 self.val_is_str = false;
@@ -8899,7 +9656,7 @@ impl NexasVm {
                     obj.filter_r = ai(6, 100);
                     obj.filter_g = ai(7, 100);
                     obj.filter_b = ai(8, 100);
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetAnimeObject => {
@@ -8929,7 +9686,7 @@ impl NexasVm {
                         y,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetSpriteObject => {
@@ -8955,7 +9712,7 @@ impl NexasVm {
                         y,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetFontObject | FuncId::SetStringObject => {
@@ -8997,7 +9754,7 @@ impl NexasVm {
                         y,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetFillObject => {
@@ -9024,7 +9781,7 @@ impl NexasVm {
                         y1.min(y2) as f32,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetVisualObject => {
@@ -9045,7 +9802,7 @@ impl NexasVm {
                         y,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetStandObject => {
@@ -9073,7 +9830,7 @@ impl NexasVm {
                     obj.filter_r = ai(7, 100);
                     obj.filter_g = ai(8, 100);
                     obj.filter_b = ai(9, 100);
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetFaceObject => {
@@ -9089,7 +9846,7 @@ impl NexasVm {
                         y,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetMovieObject => {
@@ -9106,10 +9863,11 @@ impl NexasVm {
                         self.auto_mode = false;
                         self.faded_out_black = false;
                     }
-                    self.videos.stop(obj_id);
+                    let vk = video_key(self.cur_plane, obj_id);
+                    self.videos.stop(vk);
                     if let Some(loc) = self.vfs.locate_movie(&file) {
                         self.videos.play_object(
-                            obj_id,
+                            vk,
                             loc,
                             Arc::clone(&self.audio),
                             looping,
@@ -9131,30 +9889,41 @@ impl NexasVm {
                         y,
                         attr,
                     );
-                    self.objects.insert(obj_id, obj);
+                    self.objects.insert(pk(self.cur_plane, obj_id), obj);
                 }
             }
             FuncId::SetCharCodeObject
             | FuncId::SetCopyObject | FuncId::SetCopyStandObject | FuncId::SetCopyScreenObject => {}
             FuncId::DelObject => {
                 let obj_id = ai(0, -1);
+                let cp = self.cur_plane;
                 if obj_id < 0 {
-                    self.videos.stop_all_objects();
-                    self.objects.clear();
+                    let vks: Vec<i32> = self
+                        .objects
+                        .values()
+                        .filter(|o| o.plane_id == cp && matches!(o.kind, ObjectKind::Movie { .. }))
+                        .map(|o| video_key(o.plane_id, o.id))
+                        .collect();
+                    for vk in vks {
+                        self.videos.stop(vk);
+                    }
+                    self.objects.retain(|_, o| o.plane_id != cp);
                 } else {
-                    self.videos.stop(obj_id);
-                    self.objects.remove(&obj_id);
+                    self.videos.stop(video_key(cp, obj_id));
+                    self.objects.remove(&pk(cp, obj_id));
                 }
             }
             FuncId::MoveObject => {
                 let (obj_id, time, x, y, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if x != NOCHANGEVALUE {
-                        if task != 0 { o.x.enqueue_to(x as f32, time); } else { o.x.start_to(x as f32, time); }
+                        let tx = rel_val(&o.x, 2, x, task);
+                        if task != 0 { o.x.enqueue_to(tx, time); } else { o.x.start_to(tx, time); }
                     }
                     if y != NOCHANGEVALUE {
-                        if task != 0 { o.y.enqueue_to(y as f32, time); } else { o.y.start_to(y as f32, time); }
+                        let ty = rel_val(&o.y, 3, y, task);
+                        if task != 0 { o.y.enqueue_to(ty, time); } else { o.y.start_to(ty, time); }
                     }
                     if wait != 0 {
                         self.wait_obj_id = obj_id;
@@ -9164,12 +9933,14 @@ impl NexasVm {
             FuncId::MoveAddObject | FuncId::MoveAddExObject => {
                 let (obj_id, time, x, y, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if x != NOCHANGEVALUE {
-                        if task != 0 { o.add_x.enqueue_to(x as f32, time); } else { o.add_x.start_to(x as f32, time); }
+                        let tx = rel_val(&o.add_x, 2, x, task);
+                        if task != 0 { o.add_x.enqueue_to(tx, time); } else { o.add_x.start_to(tx, time); }
                     }
                     if y != NOCHANGEVALUE {
-                        if task != 0 { o.add_y.enqueue_to(y as f32, time); } else { o.add_y.start_to(y as f32, time); }
+                        let ty = rel_val(&o.add_y, 3, y, task);
+                        if task != 0 { o.add_y.enqueue_to(ty, time); } else { o.add_y.start_to(ty, time); }
                     }
                     if wait != 0 {
                         self.wait_obj_id = obj_id;
@@ -9179,7 +9950,7 @@ impl NexasVm {
             FuncId::MoveSpeedObject => {
                 let (obj_id, time, vx, vy, _task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.vel_x = vx as f32 / 100.0;
                     o.vel_y = vy as f32 / 100.0;
                     let (dur, _) = decode_nexas_time(time);
@@ -9193,7 +9964,7 @@ impl NexasVm {
                 // protdef.h:3554: MoveVectorObject(id, time, speed(100=1px/frame), angle_deg, task, wait)
                 let (obj_id, time, spd, deg, _task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     let ang = (deg as f32).to_radians();
                     let s = spd as f32 / 100.0;
                     o.vel_x = ang.cos() * s;
@@ -9206,25 +9977,36 @@ impl NexasVm {
                 }
             }
             FuncId::ViewObject => {
-                let (obj_id, time, z) = (ai(0, 0), ai(1, 0), ai(2, 100));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
-                    o.zoom_cycle_x.stop();
-                    o.zoom_cycle_y.stop();
-                    o.zoom_x.start_to(z as f32, time);
-                    o.zoom_y.start_to(z as f32, time);
+                let (obj_id, time, z, task) = (ai(0, 0), ai(1, 0), ai(2, 100), ai(3, 0));
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
+                    if z != NOCHANGEVALUE {
+                        o.zoom_cycle_x.stop();
+                        o.zoom_cycle_y.stop();
+                        let tzx = rel_val(&o.zoom_x, 2, z, task);
+                        let tzy = rel_val(&o.zoom_y, 2, z, task);
+                        if task != 0 {
+                            o.zoom_x.enqueue_to(tzx, time);
+                            o.zoom_y.enqueue_to(tzy, time);
+                        } else {
+                            o.zoom_x.start_to(tzx, time);
+                            o.zoom_y.start_to(tzy, time);
+                        }
+                    }
                 }
             }
             FuncId::ZoomObject => {
                 let (obj_id, time, zx, zy, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 100), ai(3, 100), ai(4, 0), ai(5, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if zx != NOCHANGEVALUE {
                         o.zoom_cycle_x.stop();
-                        if task != 0 { o.zoom_x.enqueue_to(zx as f32, time); } else { o.zoom_x.start_to(zx as f32, time); }
+                        let tzx = rel_val(&o.zoom_x, 2, zx, task);
+                        if task != 0 { o.zoom_x.enqueue_to(tzx, time); } else { o.zoom_x.start_to(tzx, time); }
                     }
                     if zy != NOCHANGEVALUE {
                         o.zoom_cycle_y.stop();
-                        if task != 0 { o.zoom_y.enqueue_to(zy as f32, time); } else { o.zoom_y.start_to(zy as f32, time); }
+                        let tzy = rel_val(&o.zoom_y, 3, zy, task);
+                        if task != 0 { o.zoom_y.enqueue_to(tzy, time); } else { o.zoom_y.start_to(tzy, time); }
                     }
                     if wait != 0 {
                         self.wait_obj_id = obj_id;
@@ -9232,9 +10014,12 @@ impl NexasVm {
                 }
             }
             FuncId::ZoomCycleObject => {
-                let (obj_id, time, sx0, sx1, sy0, sy1) =
+                // protdef.h:3633: (id, time, start_x, start_y, end_x, end_y, task=0)
+                let (obj_id, time, sx0, sy0, sx1, sy1) =
                     (ai(0, 0), ai(1, 0), ai(2, 100), ai(3, 100), ai(4, 100), ai(5, 100));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
+                    o.zoom_x = Tween::constant(sx0 as f32);
+                    o.zoom_y = Tween::constant(sy0 as f32);
                     o.zoom_cycle_x.start(time, sx0 as f32, sx1 as f32);
                     o.zoom_cycle_y.start(time, sy0 as f32, sy1 as f32);
                 }
@@ -9242,11 +10027,12 @@ impl NexasVm {
             FuncId::RotateObject => {
                 let (obj_id, time, deg, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if deg != NOCHANGEVALUE {
                         o.rot_cycle.stop();
                         o.rotate_speed = 0.0;
-                        if task != 0 { o.rotate.enqueue_to(deg as f32, time); } else { o.rotate.start_to(deg as f32, time); }
+                        let td = rel_val(&o.rotate, 2, deg, task);
+                        if task != 0 { o.rotate.enqueue_to(td, time); } else { o.rotate.start_to(td, time); }
                     }
                     if wait != 0 {
                         self.wait_obj_id = obj_id;
@@ -9254,7 +10040,7 @@ impl NexasVm {
                 }
             }
             FuncId::RotateSpeedObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.rot_cycle.stop();
                     // protdef.h:3655: 100 = 1 degree per 60fps frame (= 60 deg/sec)
                     o.rotate_speed = ai(2, 0) as f32 * 0.6;
@@ -9262,7 +10048,7 @@ impl NexasVm {
             }
             FuncId::RotateCycleObject => {
                 let (obj_id, time, start_deg, end_deg) = (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.rotate_speed = 0.0;
                     o.rot_cycle.start(time, start_deg as f32, end_deg as f32);
                 }
@@ -9270,12 +10056,14 @@ impl NexasVm {
             FuncId::TurnObject => {
                 let (obj_id, time, rx, ry, task, wait) =
                     (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if rx != NOCHANGEVALUE {
-                        if task != 0 { o.turn_x.enqueue_to(rx as f32, time); } else { o.turn_x.start_to(rx as f32, time); }
+                        let trx = rel_val(&o.turn_x, 2, rx, task);
+                        if task != 0 { o.turn_x.enqueue_to(trx, time); } else { o.turn_x.start_to(trx, time); }
                     }
                     if ry != NOCHANGEVALUE {
-                        if task != 0 { o.turn_y.enqueue_to(ry as f32, time); } else { o.turn_y.start_to(ry as f32, time); }
+                        let try_ = rel_val(&o.turn_y, 3, ry, task);
+                        if task != 0 { o.turn_y.enqueue_to(try_, time); } else { o.turn_y.start_to(try_, time); }
                     }
                     if wait != 0 {
                         self.wait_obj_id = obj_id;
@@ -9284,19 +10072,19 @@ impl NexasVm {
             }
             FuncId::RasterXObject | FuncId::WaveXObject => {
                 let obj_id = ai(0, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.raster_x.start(ai(1, 0), ai(2, 8), ai(3, 8), ai(4, 8));
                 }
             }
             FuncId::RasterYObject | FuncId::WaveYObject => {
                 let obj_id = ai(0, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.raster_y.start(ai(1, 0), ai(2, 8), ai(3, 8), ai(4, 8));
                 }
             }
             FuncId::ShakeObject => {
                 let obj_id = ai(0, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.shake.start(ai(1, 50), ai(2, 1), ai(3, 8), ai(4, 1));
                     if ai(6, 0) != 0 {
                         self.wait_obj_id = obj_id;
@@ -9310,15 +10098,16 @@ impl NexasVm {
                 let fparam = ai(3, 100);
                 let task = ai(4, 0);
                 let wait = ai(5, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if ftype != NOCHANGEVALUE {
                         o.fade_type = ftype;
                     }
                     if fparam != NOCHANGEVALUE {
+                        let tfp = rel_val(&o.fade_param, 3, fparam, task);
                         if task != 0 {
-                            o.fade_param.enqueue_to(fparam as f32, time);
+                            o.fade_param.enqueue_to(tfp, time);
                         } else {
-                            o.fade_param.start_to(fparam as f32, time);
+                            o.fade_param.start_to(tfp, time);
                         }
                     }
                     if wait != 0 {
@@ -9331,7 +10120,7 @@ impl NexasVm {
                 let obj_id = ai(0, 0);
                 let (l, t, r, b) = (ai(2, 0), ai(3, 0), ai(4, 0), ai(5, 0));
                 let rel = ai(8, 0) != 0;
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if l == 0 && t == 0 && r == 0 && b == 0 {
                         o.clip_rect = None;
                     } else {
@@ -9343,51 +10132,69 @@ impl NexasVm {
             FuncId::BlinkObject => {
                 // protdef.h:3912: BlinkObject(id, time, start_val=100, end_val=100, task=0)
                 let (obj_id, time, start_v, end_v) = (ai(0, 0), ai(1, 0), ai(2, 100), ai(3, 100));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.blink.start(time, start_v as f32, end_v as f32);
+                }
+            }
+            FuncId::SEPlayObject => {
+                // protdef.h:3924: SEPlayObject(id, delay_time, file, end_wait_time, task, wait)
+                let fname = astr(2);
+                if let Some(dec) = self.load_decoded_audio(&fname) {
+                    if let Ok(mut a) = self.audio.lock() {
+                        a.play_se_oneshot(dec, 100, 0, 100);
+                    }
+                }
+            }
+            FuncId::DeleteFilterObject => {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
+                    o.filter = FILTER_NORMAL;
+                    o.filter_r = 100;
+                    o.filter_g = 100;
+                    o.filter_b = 100;
                 }
             }
             FuncId::TurnSpeedObject | FuncId::TurnCycleObject | FuncId::NoiseXObject
             | FuncId::NoiseYObject | FuncId::PinbokeObject | FuncId::AfterimageObject
             | FuncId::FadeFilterObject | FuncId::ScreenBlendObject
-            | FuncId::MosaicObject => {}
+            | FuncId::MosaicObject | FuncId::ScrollLinkObject | FuncId::BGMLinkObject
+            | FuncId::RotateLinkObject | FuncId::ChangeBlureObject => {}
             FuncId::SetVolumeMovieObject => {
                 let obj_id = ai(0, 0);
                 let vol = ai(1, 100).clamp(0, 100);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if let ObjectKind::Movie { volume, .. } = &mut o.kind {
                         *volume = vol;
                     }
                 }
-                self.videos.set_volume(obj_id, vol);
+                self.videos.set_volume(video_key(self.cur_plane, obj_id), vol);
             }
             FuncId::MirrorObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.mirror_x = ai(1, 0) != 0;
                     o.mirror_y = ai(2, 0) != 0;
                 }
             }
             FuncId::ChangeObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.kind = ObjectKind::Image { file: astr(2) };
                 }
             }
             FuncId::ChangeVisualObjectNo => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.kind = ObjectKind::Visual {
                         visual_no: ai(2, -1),
                     };
                 }
             }
             FuncId::ChangeStandObjectNo => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.kind = ObjectKind::Stand {
                         stand_no: ai(2, -1),
                     };
                 }
             }
             FuncId::ChangeFilterObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.filter = ai(1, FILTER_NORMAL);
                     o.filter_r = ai(2, 100);
                     o.filter_g = ai(3, 100);
@@ -9395,13 +10202,14 @@ impl NexasVm {
                 }
             }
             FuncId::TileObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
-                    o.tile_x = ai(1, 1).max(1);
-                    o.tile_y = ai(2, 1).max(1);
+                // protdef.h:4043: TileObject(id, horiz_tile_bool, vert_tile_bool)
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
+                    o.tile_x = i32::from(ai(1, 0) != 0);
+                    o.tile_y = i32::from(ai(2, 0) != 0);
                 }
             }
             FuncId::HideObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.hidden = ai(1, 0) != 0;
                 }
             }
@@ -9411,7 +10219,7 @@ impl NexasVm {
                 let enable = ai(2, 1) != 0;
                 let selectable = ai(3, 1) != 0;
                 let pixel_hit = ai(4, 0) != 0;
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     o.is_button = enable;
                     o.button_selectable = selectable;
                     o.button_pixel_hit = pixel_hit;
@@ -9419,14 +10227,14 @@ impl NexasVm {
                 }
             }
             FuncId::DisableSystemSEButtonObject => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.disable_se_mask = ai(1, 0) as u32;
                 }
             }
             FuncId::IsEnableButton => {
                 self.val_int = i32::from(
                     self.objects
-                        .get(&ai(0, 0))
+                        .get(&pk(self.cur_plane, ai(0, 0)))
                         .is_some_and(|o| o.is_button && o.button_selectable),
                 );
                 self.val_is_str = false;
@@ -9434,22 +10242,24 @@ impl NexasVm {
             FuncId::SetAttributeObject => {
                 let obj_id = ai(0, 0);
                 let attr = ai(1, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                let cp = self.cur_plane;
+                if let Some(o) = self.objects.get_mut(&pk(cp, obj_id)) {
                     o.attr = attr;
                     if let ObjectKind::Movie { looping, .. } = &mut o.kind {
                         *looping = (attr & OBJATTR_NOLOOPANIME) == 0;
-                        self.videos.set_looping(obj_id, *looping);
+                        self.videos.set_looping(video_key(cp, obj_id), *looping);
                     }
                 }
             }
             FuncId::SkipAnimeObject => {
                 let obj_id = ai(0, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                let cp = self.cur_plane;
+                if let Some(o) = self.objects.get_mut(&pk(cp, obj_id)) {
                     match &mut o.kind {
                         ObjectKind::Anime { looping, .. } => *looping = false,
                         ObjectKind::Movie { looping, .. } => {
                             *looping = false;
-                            self.videos.set_looping(obj_id, false);
+                            self.videos.set_looping(video_key(cp, obj_id), false);
                         }
                         _ => {}
                     }
@@ -9457,12 +10267,13 @@ impl NexasVm {
             }
             FuncId::PauseAnimeObject => {
                 let obj_id = ai(0, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                let cp = self.cur_plane;
+                if let Some(o) = self.objects.get_mut(&pk(cp, obj_id)) {
                     match &mut o.kind {
                         ObjectKind::Anime { paused, .. } => *paused = true,
                         ObjectKind::Movie { paused, .. } => {
                             *paused = true;
-                            self.videos.set_paused(obj_id, true);
+                            self.videos.set_paused(video_key(cp, obj_id), true);
                         }
                         _ => {}
                     }
@@ -9470,12 +10281,13 @@ impl NexasVm {
             }
             FuncId::ResumeAnimeObject => {
                 let obj_id = ai(0, 0);
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                let cp = self.cur_plane;
+                if let Some(o) = self.objects.get_mut(&pk(cp, obj_id)) {
                     match &mut o.kind {
                         ObjectKind::Anime { paused, .. } => *paused = false,
                         ObjectKind::Movie { paused, .. } => {
                             *paused = false;
-                            self.videos.set_paused(obj_id, false);
+                            self.videos.set_paused(video_key(cp, obj_id), false);
                         }
                         _ => {}
                     }
@@ -9483,27 +10295,51 @@ impl NexasVm {
             }
             FuncId::WaitAnimeObject => {
                 let obj_id = ai(0, -1);
+                let cp = self.cur_plane;
                 let is_nonloop_movie = if obj_id >= 0 {
                     self.objects
-                        .get(&obj_id)
+                        .get(&pk(cp, obj_id))
                         .is_some_and(|o| matches!(o.kind, ObjectKind::Movie { looping: false, .. }))
                 } else {
                     self.objects
                         .values()
-                        .any(|o| matches!(o.kind, ObjectKind::Movie { looping: false, .. }))
+                        .any(|o| o.plane_id == cp && matches!(o.kind, ObjectKind::Movie { looping: false, .. }))
                 };
                 if is_nonloop_movie {
-                    self.wait_movie_obj_id = obj_id;
+                    self.wait_movie_obj_id = if obj_id >= 0 { video_key(cp, obj_id) } else { -1 };
                     self.wait_movie_can_skip = false;
-                } else if self.is_object_animating(obj_id) {
+                } else if self.is_object_animating(cp, obj_id) {
                     self.wait_obj_id = obj_id;
                 }
             }
             FuncId::WaitMovieObject => {
                 let obj_id = ai(0, -1);
                 let can_skip = ai(1, 0) != 0;
-                if obj_id < 0 || !self.videos.is_finished(obj_id) {
-                    self.wait_movie_obj_id = obj_id;
+                let cp = self.cur_plane;
+                // A movie waited via WaitMovieObject MUST finish at EOF rather than looping infinitely
+                // even if SetMovieObject was called without OBJATTR_NOLOOPANIME (e.g. Seifuku/Nekura/AQUARIUM).
+                let target_vk = if obj_id >= 0 {
+                    let vk = video_key(cp, obj_id);
+                    self.videos.set_looping(vk, false);
+                    if let Some(o) = self.objects.get_mut(&pk(cp, obj_id)) {
+                        if let ObjectKind::Movie { looping, .. } = &mut o.kind {
+                            *looping = false;
+                        }
+                    }
+                    vk
+                } else {
+                    for o in self.objects.values_mut() {
+                        if (o.attr & OBJATTR_BG_MOVIE) == 0 {
+                            if let ObjectKind::Movie { looping, .. } = &mut o.kind {
+                                *looping = false;
+                                self.videos.set_looping(video_key(o.plane_id, o.id), false);
+                            }
+                        }
+                    }
+                    -1
+                };
+                if target_vk < 0 || !self.videos.is_finished(target_vk) {
+                    self.wait_movie_obj_id = target_vk;
                     self.wait_movie_can_skip = can_skip;
                 }
             }
@@ -9519,10 +10355,11 @@ impl NexasVm {
             | FuncId::WaitFadeObject => {
                 let obj_id = ai(0, -1);
                 let task = ai(1, 0);
+                let cp = self.cur_plane;
                 if task != 0 && obj_id >= 0 {
                     // Task-queue synchronization barrier (critical for FeelIcon_汗.spm fade-out delay.):
                     // Hold shorter channels (especially fade_param) until the waited channel finishes.
-                    if let Some(o) = self.objects.get_mut(&obj_id) {
+                    if let Some(o) = self.objects.get_mut(&pk(cp, obj_id)) {
                         let target_ms = match id {
                             FuncId::WaitMoveSpeedObject | FuncId::WaitMoveVectorObject => {
                                 o.vel_timer_ms.unwrap_or(0.0).max(o.zoom_x.remaining_ms()).max(o.zoom_y.remaining_ms())
@@ -9546,28 +10383,28 @@ impl NexasVm {
                             o.fade_param.enqueue_hold_ms(target_ms - fade_rem);
                         }
                     }
-                } else if self.is_object_animating(obj_id) {
+                } else if self.is_object_animating(cp, obj_id) {
                     self.wait_obj_id = obj_id;
                 }
             }
             FuncId::StopObject => {
-                self.finish_object_anims(ai(0, -1));
+                self.finish_object_anims(self.cur_plane, ai(0, -1));
             }
             FuncId::SetObjectOrigin => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.origin_x = ai(1, 0) as f32;
                     o.origin_y = ai(2, 0) as f32;
                 }
             }
             FuncId::SetObjectZoomCenter => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.zoom_cx = ai(1, 0) as f32;
                     o.zoom_cy = ai(2, 0) as f32;
                     o.has_custom_zoom_center = true;
                 }
             }
             FuncId::SetObjectRotateCenter => {
-                if let Some(o) = self.objects.get_mut(&ai(0, 0)) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     o.rotate_cx = ai(1, 0) as f32;
                     o.rotate_cy = ai(2, 0) as f32;
                     o.has_custom_rotate_center = true;
@@ -9575,7 +10412,7 @@ impl NexasVm {
             }
             FuncId::SetObjectAnimeNo => {
                 let (obj_id, ano, pno, change_type) = (ai(0, 0), ai(1, -1), ai(2, -1), ai(3, 0));
-                if let Some(o) = self.objects.get_mut(&obj_id) {
+                if let Some(o) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
                     if let ObjectKind::Anime {
                         anim_no,
                         pat_override,
@@ -9606,7 +10443,7 @@ impl NexasVm {
             FuncId::GetObjectAnimeNo => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .and_then(|o| match o.kind {
                         ObjectKind::Anime { anim_no, .. } => Some(anim_no),
                         _ => None,
@@ -9617,7 +10454,7 @@ impl NexasVm {
             FuncId::GetObjectAnimeMax => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .and_then(|o| match &o.kind {
                         ObjectKind::Anime { spm, .. } => Some(metrics.spm_anim_count(spm)),
                         _ => None,
@@ -9628,7 +10465,7 @@ impl NexasVm {
             FuncId::GetObjectX => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| o.x.final_target().round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -9636,31 +10473,31 @@ impl NexasVm {
             FuncId::GetObjectY => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| o.y.final_target().round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetObjectActX => {
-                self.val_int = self.objects.get(&ai(0, 0)).map(|o| o.act_x().round() as i32).unwrap_or(0);
+                self.val_int = self.objects.get(&pk(self.cur_plane, ai(0, 0))).map(|o| o.act_x().round() as i32).unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetObjectActY => {
-                self.val_int = self.objects.get(&ai(0, 0)).map(|o| o.act_y().round() as i32).unwrap_or(0);
+                self.val_int = self.objects.get(&pk(self.cur_plane, ai(0, 0))).map(|o| o.act_y().round() as i32).unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetObjectOriginX => {
-                self.val_int = self.objects.get(&ai(0, 0)).map(|o| o.origin_x.round() as i32).unwrap_or(0);
+                self.val_int = self.objects.get(&pk(self.cur_plane, ai(0, 0))).map(|o| o.origin_x.round() as i32).unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetObjectOriginY => {
-                self.val_int = self.objects.get(&ai(0, 0)).map(|o| o.origin_y.round() as i32).unwrap_or(0);
+                self.val_int = self.objects.get(&pk(self.cur_plane, ai(0, 0))).map(|o| o.origin_y.round() as i32).unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetObjectWidth => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| self.object_screen_rect(o, metrics).2.round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -9668,7 +10505,7 @@ impl NexasVm {
             FuncId::GetObjectHeight => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| self.object_screen_rect(o, metrics).3.round() as i32)
                     .unwrap_or(0);
                 self.val_is_str = false;
@@ -9676,7 +10513,7 @@ impl NexasVm {
             FuncId::GetObjectZoomX => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| o.zoom_x.final_target().round() as i32)
                     .unwrap_or(100);
                 self.val_is_str = false;
@@ -9684,32 +10521,33 @@ impl NexasVm {
             FuncId::GetObjectZoomY => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| o.zoom_y.final_target().round() as i32)
                     .unwrap_or(100);
                 self.val_is_str = false;
             }
             FuncId::GetObjectFadeType => {
-                self.val_int = self.objects.get(&ai(0, 0)).map(|o| o.fade_type).unwrap_or(0);
+                self.val_int = self.objects.get(&pk(self.cur_plane, ai(0, 0))).map(|o| o.fade_type).unwrap_or(0);
                 self.val_is_str = false;
             }
             FuncId::GetObjectFadeParam => {
                 self.val_int = self
                     .objects
-                    .get(&ai(0, 0))
+                    .get(&pk(self.cur_plane, ai(0, 0)))
                     .map(|o| o.fade_param.final_target().round() as i32)
                     .unwrap_or(100);
                 self.val_is_str = false;
             }
             FuncId::IsExistObject => {
-                self.val_int = i32::from(self.objects.contains_key(&ai(0, 0)));
+                self.val_int = i32::from(self.objects.contains_key(&pk(self.cur_plane, ai(0, 0))));
                 self.val_is_str = false;
             }
             FuncId::SearchEmptyObject => {
                 let (mut s, e, step) = (ai(0, 0), ai(1, 999), ai(2, 1).max(1));
+                let cp = self.cur_plane;
                 let mut found = -1;
                 while s <= e {
-                    if !self.objects.contains_key(&s) {
+                    if !self.objects.contains_key(&pk(cp, s)) {
                         found = s;
                         break;
                     }
@@ -9720,7 +10558,7 @@ impl NexasVm {
             }
             FuncId::HitCheckObject => {
                 let (obj_id, px, py) = (ai(0, 0), ai(1, 0) as f32, ai(2, 0) as f32);
-                self.val_int = if let Some(o) = self.objects.get(&obj_id) {
+                self.val_int = if let Some(o) = self.objects.get(&pk(self.cur_plane, obj_id)) {
                     let (rx, ry, rw, rh) = self.object_screen_rect(o, metrics);
                     i32::from(px >= rx && px <= rx + rw && py >= ry && py <= ry + rh)
                 } else {
@@ -9738,7 +10576,7 @@ impl NexasVm {
                 let anim_max = ai(3, anim_min).max(anim_min);
                 let attr = ai(4, 0);
                 self.object_groups.insert(
-                    gid,
+                    pk(self.cur_plane, gid),
                     ObjectGroup {
                         id: gid,
                         plane_id: self.cur_plane,
@@ -9785,14 +10623,15 @@ impl NexasVm {
             }
             FuncId::DelObjectGroup => {
                 let gid = ai(0, -1);
+                let cp = self.cur_plane;
                 if gid < 0 {
-                    self.object_groups.clear();
+                    self.object_groups.retain(|_, g| g.plane_id != cp);
                 } else {
-                    self.object_groups.remove(&gid);
+                    self.object_groups.remove(&pk(cp, gid));
                 }
             }
             FuncId::IntervalObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     let a = (ai(1, 10).max(1) * 10) as f32;
                     let b = (ai(2, 30).max(1) * 10) as f32;
                     g.min_interval_ms = a.min(b);
@@ -9800,14 +10639,14 @@ impl NexasVm {
                 }
             }
             FuncId::ClipObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     let (l, t, r, b) = (ai(1, 0), ai(2, 0), ai(3, self.db.screen_width), ai(4, self.db.screen_height));
                     g.has_clip = !(l == 0 && t == 0 && r == 0 && b == 0);
                     g.clip_rect = [l as f32, t as f32, r as f32, b as f32];
                 }
             }
             FuncId::MoveObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.min_x = ai(1, 0) as f32;
                     g.min_y = ai(2, 0) as f32;
                     g.max_x = ai(3, self.db.screen_width) as f32;
@@ -9816,7 +10655,7 @@ impl NexasVm {
             }
             FuncId::MoveSpeedObjectGroup => {
                 // protdef.h:4843: (id, vx_min, vx_max, vy_min, vy_max)
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.use_vector = false;
                     g.vx_min = ai(1, 0) as f32 / 100.0;
                     g.vx_max = ai(2, 0) as f32 / 100.0;
@@ -9826,7 +10665,7 @@ impl NexasVm {
             }
             FuncId::MoveVectorObjectGroup => {
                 // protdef.h:4852: (id, speed_min, speed_max, angle_min, angle_max)
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.use_vector = true;
                     g.speed_min = ai(1, 100) as f32 / 100.0;
                     g.speed_max = ai(2, 200) as f32 / 100.0;
@@ -9836,7 +10675,7 @@ impl NexasVm {
             }
             FuncId::ZoomObjectGroup => {
                 // protdef.h:4861: (id, zx_min, zx_max, zy_min = -1, zy_max = -1)
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.zoom_min = ai(1, 80) as f32;
                     g.zoom_max = ai(2, 120) as f32;
                     let zy0 = ai(3, -1);
@@ -9853,26 +10692,26 @@ impl NexasVm {
                 }
             }
             FuncId::RotateObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.rot_min = ai(1, 0) as f32;
                     g.rot_max = ai(2, 360) as f32;
                 }
             }
             FuncId::RotateSpeedObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     // 100 = 1 deg/frame @ 60fps = 60 deg/sec
                     g.rot_speed_min = ai(1, -30) as f32 * 0.6;
                     g.rot_speed_max = ai(2, 30) as f32 * 0.6;
                 }
             }
             FuncId::ShakeObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.shake_amp = ai(2, 8) as f32;
                     g.shake_cycle_ms = (ai(3, 1).max(1) * 160) as f32;
                 }
             }
             FuncId::FadeObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     let ft = ai(2, FADE_ALPHA);
                     let fp = ai(3, 100);
                     if ft != NOCHANGEVALUE {
@@ -9884,19 +10723,20 @@ impl NexasVm {
                 }
             }
             FuncId::RotateLinkObjectGroup => {
-                if let Some(g) = self.object_groups.get_mut(&ai(0, 0)) {
+                if let Some(g) = self.object_groups.get_mut(&pk(self.cur_plane, ai(0, 0))) {
                     g.rotate_link = ai(1, 1) != 0;
                 }
             }
             FuncId::IsExistObjectGroup => {
-                self.val_int = i32::from(self.object_groups.contains_key(&ai(0, 0)));
+                self.val_int = i32::from(self.object_groups.contains_key(&pk(self.cur_plane, ai(0, 0))));
                 self.val_is_str = false;
             }
             FuncId::SearchEmptyObjectGroup => {
                 let (mut s, e, step) = (ai(0, 0), ai(1, 999), ai(2, 1).max(1));
+                let cp = self.cur_plane;
                 let mut found = -1;
                 while s <= e {
-                    if !self.object_groups.contains_key(&s) {
+                    if !self.object_groups.contains_key(&pk(cp, s)) {
                         found = s;
                         break;
                     }
@@ -9934,6 +10774,15 @@ impl NexasVm {
                 let p = ai(0, -1);
                 if p < 0 {
                     // protdef.h: -1 deletes all planes except plane 0.
+                    let vks: Vec<i32> = self
+                        .objects
+                        .values()
+                        .filter(|o| o.plane_id != 0 && matches!(o.kind, ObjectKind::Movie { .. }))
+                        .map(|o| video_key(o.plane_id, o.id))
+                        .collect();
+                    for vk in vks {
+                        self.videos.stop(vk);
+                    }
                     self.planes.retain(|&k, _| k == 0);
                     self.planes.entry(0).or_default();
                     self.objects.retain(|_, o| o.plane_id == 0);
@@ -9941,6 +10790,15 @@ impl NexasVm {
                     self.object_groups.retain(|_, g| g.plane_id == 0);
                     self.cur_plane = 0;
                 } else if p > 0 {
+                    let vks: Vec<i32> = self
+                        .objects
+                        .values()
+                        .filter(|o| o.plane_id == p && matches!(o.kind, ObjectKind::Movie { .. }))
+                        .map(|o| video_key(o.plane_id, o.id))
+                        .collect();
+                    for vk in vks {
+                        self.videos.stop(vk);
+                    }
                     self.planes.remove(&p);
                     self.objects.retain(|_, o| o.plane_id != p);
                     self.stands.retain(|_, s| s.plane_id != p);
@@ -9957,16 +10815,29 @@ impl NexasVm {
                 self.planes.entry(ai(0, 0)).or_default().visible = false;
             }
             FuncId::MovePlane => {
-                let (t, x, y) = (ai(0, 0), ai(1, 0), ai(2, 0));
+                let (t, x, y, wait) = (ai(0, 0), ai(1, 0), ai(2, 0), ai(3, 0));
                 let pl = self.planes.entry(self.cur_plane).or_default();
                 if x != NOCHANGEVALUE {
-                    pl.plane_x.start_to(x as f32, t);
+                    let tx = rel_val(&pl.plane_x, 1, x, 0);
+                    pl.plane_x.start_to(tx, t);
                 }
                 if y != NOCHANGEVALUE {
-                    pl.plane_y.start_to(y as f32, t);
+                    let ty = rel_val(&pl.plane_y, 2, y, 0);
+                    pl.plane_y.start_to(ty, t);
+                }
+                if wait != 0 && (t & 0xFFFF) > 0 && !self.fast_forward_waits {
+                    self.wait_visual_fx = true;
                 }
             }
-            FuncId::WaitPlane => {}
+            FuncId::WaitPlane => {
+                let active = self
+                    .planes
+                    .values()
+                    .any(|p| p.plane_x.is_active() || p.plane_y.is_active());
+                if active && !self.fast_forward_waits {
+                    self.wait_visual_fx = true;
+                }
+            }
             FuncId::GetPlaneNo => {
                 self.val_int = self.cur_plane;
                 self.val_is_str = false;
@@ -10105,24 +10976,28 @@ impl NexasVm {
             FuncId::WaitSE => {
                 let ch = ai(0, -1);
                 let can_skip = ai(1, 0) != 0;
+                // If waiting on a one-shot OP track while a foreground movie object is active,
+                // disable movie looping so the video holds its final frame instead of seeking back to 0:00.
+                if ch < 0 && self.has_foreground_movie_object() {
+                    for o in self.objects.values_mut() {
+                        if !o.hidden && (o.attr & OBJATTR_BG_MOVIE) == 0 {
+                            if let ObjectKind::Movie { looping, .. } = &mut o.kind {
+                                *looping = false;
+                                self.videos.set_looping(video_key(o.plane_id, o.id), false);
+                            }
+                        }
+                    }
+                }
                 if self.audio.lock().map(|a| a.is_se_playing(ch)).unwrap_or(false) {
                     self.wait_se = ch;
                     self.wait_se_can_skip = can_skip;
                 } else if ch < 0 && self.has_foreground_movie_object() {
-                    // Fallback if a movie's companion timer SE (e.g. op_bgm.ogg) is missing:
-                    // wait on the active foreground movie so it plays instead of terminating on frame 0.
-                    if let Some((&mid, _)) = self.objects.iter().find(|(_, o)| {
+                    if let Some(o) = self.objects.values().find(|o| {
                         !o.hidden
                             && matches!(o.kind, ObjectKind::Movie { .. })
                             && (o.attr & OBJATTR_BG_MOVIE) == 0
                     }) {
-                        self.videos.set_looping(mid, false);
-                        if let Some(o) = self.objects.get_mut(&mid) {
-                            if let ObjectKind::Movie { looping, .. } = &mut o.kind {
-                                *looping = false;
-                            }
-                        }
-                        self.wait_movie_obj_id = mid;
+                        self.wait_movie_obj_id = video_key(o.plane_id, o.id);
                         self.wait_movie_can_skip = true;
                     }
                 }
@@ -10275,7 +11150,15 @@ impl NexasVm {
                 self.val_int = i32::from(self.player_name_changed[slot]);
                 self.val_is_str = false;
             }
-            FuncId::GetLanguageConfigUI | FuncId::GetLanguageSaveScript | FuncId::GetLanguageOS => {
+            FuncId::GetLanguageConfigUI => {
+                self.val_int = self.persistent.config.ui_language.max(1);
+                self.val_is_str = false;
+            }
+            FuncId::GetLanguageSaveScript => {
+                self.val_int = self.persistent.config.script_language.max(1);
+                self.val_is_str = false;
+            }
+            FuncId::GetLanguageOS => {
                 self.val_int = 1; // LANGUAGE_JP
                 self.val_is_str = false;
             }
@@ -10306,6 +11189,466 @@ impl NexasVm {
                     .any(|p| p.eq_ignore_ascii_case(&pid));
                 self.val_int = i32::from(is_read);
                 self.val_is_str = false;
+            }
+            FuncId::ConstaHasUnread => {
+                self.val_int = i32::from(self.consta_has_unread());
+                self.val_is_str = false;
+            }
+
+            // AsyncStand task list builtins (protdef.h:3140..3300)
+            FuncId::ClearAsyncStand | FuncId::ClearTaskAsyncStand => {
+                let slot = ai(0, 0);
+                let tid = ai(1, -1);
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
+                    if tid < 0 {
+                        st.async_tasks.clear();
+                    } else {
+                        st.async_tasks.remove(&tid);
+                    }
+                }
+            }
+            FuncId::StartAsyncStand => {
+                let slot = ai(0, 0);
+                let tid = ai(1, -1);
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
+                    for (&k, tr) in &mut st.async_tasks {
+                        if tid < 0 || k == tid {
+                            tr.running = true;
+                            tr.finished = false;
+                            tr.pc = 0;
+                            tr.timer_ms = 0.0;
+                            tr.jump_counts.clear();
+                        }
+                    }
+                }
+            }
+            FuncId::EndAsyncStand => {
+                let slot = ai(0, 0);
+                let tid = ai(1, -1);
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
+                    for (&k, tr) in &mut st.async_tasks {
+                        if tid < 0 || k == tid {
+                            tr.running = false;
+                            tr.finished = true;
+                        }
+                    }
+                }
+            }
+            FuncId::MoveTaskAsyncStand
+            | FuncId::MoveAddTaskAsyncStand
+            | FuncId::ZoomTaskAsyncStand
+            | FuncId::RotateTaskAsyncStand
+            | FuncId::TurnTaskAsyncStand
+            | FuncId::ShakeTaskAsyncStand
+            | FuncId::FadeTaskAsyncStand
+            | FuncId::SleepTaskAsyncStand
+            | FuncId::SleepRandomTaskAsyncStand
+            | FuncId::JumpTaskAsyncStand
+            | FuncId::StopTaskAsyncStand
+            | FuncId::DelTaskAsyncStand => {
+                let slot = ai(0, 0);
+                let tid = ai(1, 0);
+                let step = match id {
+                    FuncId::MoveTaskAsyncStand => AsyncTaskStep::Move {
+                        time: ai(2, 0),
+                        x: ai(3, NOCHANGEVALUE),
+                        rel_x: is_rel(3),
+                        y: ai(4, NOCHANGEVALUE),
+                        rel_y: is_rel(4),
+                    },
+                    FuncId::MoveAddTaskAsyncStand => AsyncTaskStep::MoveAdd {
+                        time: ai(2, 0),
+                        dx: ai(3, NOCHANGEVALUE),
+                        dy: ai(4, NOCHANGEVALUE),
+                    },
+                    FuncId::ZoomTaskAsyncStand => AsyncTaskStep::Zoom {
+                        time: ai(2, 0),
+                        zx: ai(3, 100),
+                        rel_zx: is_rel(3),
+                        zy: ai(4, 100),
+                        rel_zy: is_rel(4),
+                    },
+                    FuncId::RotateTaskAsyncStand => AsyncTaskStep::Rotate {
+                        time: ai(2, 0),
+                        angle: ai(3, 0),
+                    },
+                    FuncId::TurnTaskAsyncStand => AsyncTaskStep::Turn {
+                        time: ai(2, 0),
+                        rx: ai(3, 0),
+                        ry: ai(4, 0),
+                    },
+                    FuncId::ShakeTaskAsyncStand => AsyncTaskStep::Shake {
+                        time: ai(2, 50),
+                        mode: ai(3, 1),
+                        amp: ai(4, 8),
+                        period: ai(5, 1),
+                    },
+                    FuncId::FadeTaskAsyncStand => AsyncTaskStep::Fade {
+                        time: ai(2, 50),
+                        ftype: ai(3, FADE_ALPHA),
+                        rel_ft: is_rel(3),
+                        fval: ai(4, 100),
+                        rel_fv: is_rel(4),
+                    },
+                    FuncId::SleepTaskAsyncStand => AsyncTaskStep::Sleep { time: ai(2, 0) },
+                    FuncId::SleepRandomTaskAsyncStand => AsyncTaskStep::SleepRandom {
+                        min_time: ai(2, 0),
+                        max_time: ai(3, 0),
+                    },
+                    FuncId::JumpTaskAsyncStand => AsyncTaskStep::Jump {
+                        target_idx: ai(2, 0).max(0) as usize,
+                        max_loops: ai(3, -1),
+                    },
+                    FuncId::StopTaskAsyncStand => AsyncTaskStep::Stop,
+                    _ => AsyncTaskStep::Delete,
+                };
+                if let Some(st) = self.stands.get_mut(&pk(self.cur_plane, slot)) {
+                    st.async_tasks
+                        .entry(tid)
+                        .or_insert_with(AsyncTaskTrack::default)
+                        .steps
+                        .push(step);
+                }
+            }
+            FuncId::WaitEndAsyncStand => {
+                let slot = ai(0, 0);
+                let tid = ai(1, -1);
+                let done = self.stands.get(&pk(self.cur_plane, slot)).is_none_or(|st| {
+                    if tid < 0 {
+                        st.async_tasks.values().any(|t| t.finished) || st.async_tasks.is_empty()
+                    } else {
+                        st.async_tasks.get(&tid).is_none_or(|t| t.finished)
+                    }
+                });
+                self.val_int = i32::from(done);
+                self.val_is_str = false;
+            }
+
+            // AsyncObject task list builtins (protdef.h:4580..4780)
+            FuncId::ClearAsyncObject | FuncId::ClearTaskAsyncObject => {
+                let obj_id = ai(0, 0);
+                let tid = ai(1, -1);
+                if let Some(obj) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
+                    if tid < 0 {
+                        obj.async_tasks.clear();
+                    } else {
+                        obj.async_tasks.remove(&tid);
+                    }
+                }
+            }
+            FuncId::StartAsyncObject => {
+                let obj_id = ai(0, 0);
+                let tid = ai(1, -1);
+                if let Some(obj) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
+                    for (&k, tr) in &mut obj.async_tasks {
+                        if tid < 0 || k == tid {
+                            tr.running = true;
+                            tr.finished = false;
+                            tr.pc = 0;
+                            tr.timer_ms = 0.0;
+                            tr.jump_counts.clear();
+                        }
+                    }
+                }
+            }
+            FuncId::EndAsyncObject => {
+                let obj_id = ai(0, 0);
+                let tid = ai(1, -1);
+                if let Some(obj) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
+                    for (&k, tr) in &mut obj.async_tasks {
+                        if tid < 0 || k == tid {
+                            tr.running = false;
+                            tr.finished = true;
+                        }
+                    }
+                }
+            }
+            FuncId::MoveTaskAsyncObject
+            | FuncId::MoveAddTaskAsyncObject
+            | FuncId::MoveAddExTaskAsyncObject
+            | FuncId::ZoomTaskAsyncObject
+            | FuncId::RotateTaskAsyncObject
+            | FuncId::TurnTaskAsyncObject
+            | FuncId::ShakeTaskAsyncObject
+            | FuncId::FadeTaskAsyncObject
+            | FuncId::HideTaskAsyncObject
+            | FuncId::AnimeTaskAsyncObject
+            | FuncId::SEPlayTaskAsyncObject
+            | FuncId::SleepTaskAsyncObject
+            | FuncId::SleepRandomTaskAsyncObject
+            | FuncId::JumpTaskAsyncObject
+            | FuncId::StopTaskAsyncObject
+            | FuncId::DelTaskAsyncObject => {
+                let obj_id = ai(0, 0);
+                let tid = ai(1, 0);
+                let step = match id {
+                    FuncId::MoveTaskAsyncObject => AsyncTaskStep::Move {
+                        time: ai(2, 0),
+                        x: ai(3, NOCHANGEVALUE),
+                        rel_x: is_rel(3),
+                        y: ai(4, NOCHANGEVALUE),
+                        rel_y: is_rel(4),
+                    },
+                    FuncId::MoveAddTaskAsyncObject | FuncId::MoveAddExTaskAsyncObject => {
+                        AsyncTaskStep::MoveAdd {
+                            time: ai(2, 0),
+                            dx: ai(3, NOCHANGEVALUE),
+                            dy: ai(4, NOCHANGEVALUE),
+                        }
+                    }
+                    FuncId::ZoomTaskAsyncObject => AsyncTaskStep::Zoom {
+                        time: ai(2, 0),
+                        zx: ai(3, 100),
+                        rel_zx: is_rel(3),
+                        zy: ai(4, 100),
+                        rel_zy: is_rel(4),
+                    },
+                    FuncId::RotateTaskAsyncObject => AsyncTaskStep::Rotate {
+                        time: ai(2, 0),
+                        angle: ai(3, 0),
+                    },
+                    FuncId::TurnTaskAsyncObject => AsyncTaskStep::Turn {
+                        time: ai(2, 0),
+                        rx: ai(3, 0),
+                        ry: ai(4, 0),
+                    },
+                    FuncId::ShakeTaskAsyncObject => AsyncTaskStep::Shake {
+                        time: ai(2, 50),
+                        mode: ai(3, 1),
+                        amp: ai(4, 8),
+                        period: ai(5, 1),
+                    },
+                    FuncId::FadeTaskAsyncObject => AsyncTaskStep::Fade {
+                        time: ai(2, 50),
+                        ftype: ai(3, FADE_ALPHA),
+                        rel_ft: is_rel(3),
+                        fval: ai(4, 100),
+                        rel_fv: is_rel(4),
+                    },
+                    FuncId::HideTaskAsyncObject => AsyncTaskStep::Hide {
+                        hidden: ai(2, 0) != 0,
+                    },
+                    FuncId::AnimeTaskAsyncObject => AsyncTaskStep::Anime {
+                        time: ai(2, 0),
+                        anim_no: ai(3, -1),
+                        pat_no: ai(4, -1),
+                    },
+                    FuncId::SEPlayTaskAsyncObject => AsyncTaskStep::SEPlay {
+                        file: astr(2),
+                        wait_time: ai(3, -1),
+                    },
+                    FuncId::SleepTaskAsyncObject => AsyncTaskStep::Sleep { time: ai(2, 0) },
+                    FuncId::SleepRandomTaskAsyncObject => AsyncTaskStep::SleepRandom {
+                        min_time: ai(2, 0),
+                        max_time: ai(3, 0),
+                    },
+                    FuncId::JumpTaskAsyncObject => AsyncTaskStep::Jump {
+                        target_idx: ai(2, 0).max(0) as usize,
+                        max_loops: ai(3, -1),
+                    },
+                    FuncId::StopTaskAsyncObject => AsyncTaskStep::Stop,
+                    _ => AsyncTaskStep::Delete,
+                };
+                if let Some(obj) = self.objects.get_mut(&pk(self.cur_plane, obj_id)) {
+                    obj.async_tasks
+                        .entry(tid)
+                        .or_insert_with(AsyncTaskTrack::default)
+                        .steps
+                        .push(step);
+                }
+            }
+            FuncId::WaitEndAsyncObject => {
+                let obj_id = ai(0, 0);
+                let tid = ai(1, -1);
+                let done = self.objects.get(&pk(self.cur_plane, obj_id)).is_none_or(|obj| {
+                    if tid < 0 {
+                        obj.async_tasks.values().any(|t| t.finished) || obj.async_tasks.is_empty()
+                    } else {
+                        obj.async_tasks.get(&tid).is_none_or(|t| t.finished)
+                    }
+                });
+                self.val_int = i32::from(done);
+                self.val_is_str = false;
+            }
+
+            // Heroine Produce / Ikusei builtins (Seifuku Kanojo 2+)
+            FuncId::ProduceEnable => {
+                self.produce_enabled = true;
+                self.produce_id = ai(0, 0);
+            }
+            FuncId::ProduceDisable => {
+                self.produce_enabled = false;
+                self.produce_id = -1;
+            }
+            FuncId::ProduceSelect => {
+                let pid = ai(0, 0).max(0) as usize;
+                self.auto_mode = false;
+                self.skip_mode = false;
+                if self.fast_forward_waits || pid >= self.db.produce_select_items.len() {
+                    let has_touch = self
+                        .db
+                        .produce_touch_items
+                        .get(pid)
+                        .is_some_and(|arr| arr.iter().any(|c| !c.label.is_empty() || c.item_idx > 0));
+                    self.commit_produce_selection(pid, 0, 0, has_touch);
+                } else {
+                    self.overlay = OverlayState::ProduceMenu {
+                        produce_id: pid,
+                        selected_item: 0,
+                        selected_touch: 0,
+                        picking_touch: false,
+                    };
+                }
+            }
+            FuncId::ProduceShowResult => {
+                let l_add = *self.flags.get(&152).unwrap_or(&0);
+                let f_add = *self.flags.get(&153).unwrap_or(&0);
+                if l_add != 0 || f_add != 0 {
+                    self.show_info_message(
+                        format!("ラブラブ度 +{l_add}% / フォロワー +{f_add}"),
+                        InfoMsgKind::Special,
+                    );
+                }
+            }
+            FuncId::ProduceCommitFlags => {
+                // Exact flag commit matching SEIFUKU2.exe 0x64e380:
+                // flg[148] += flg[152]; flg[149] += flg[153];
+                // if flg[150] == 0 { flg[150] = flg[154]; }
+                // flg[152..=154] = 0;
+                let l_add = *self.flags.get(&152).unwrap_or(&0);
+                let f_add = *self.flags.get(&153).unwrap_or(&0);
+                let c_add = *self.flags.get(&154).unwrap_or(&0);
+                *self.flags.entry(148).or_insert(0) += l_add;
+                *self.flags.entry(149).or_insert(0) += f_add;
+                if *self.flags.get(&150).unwrap_or(&0) == 0 {
+                    self.flags.insert(150, c_add);
+                }
+                self.flags.insert(152, 0);
+                self.flags.insert(153, 0);
+                self.flags.insert(154, 0);
+            }
+            FuncId::ProduceShowHud => {
+                self.produce_hud = ProduceHudState {
+                    visible: true,
+                    love: ai(0, 0),
+                    follow: ai(1, 0),
+                };
+            }
+            FuncId::ProduceHideHud => {
+                self.produce_hud.visible = false;
+            }
+        }
+    }
+
+    fn commit_produce_selection(
+        &mut self,
+        produce_id: usize,
+        selected_item: usize,
+        selected_touch: usize,
+        has_touch: bool,
+    ) {
+        let mut love_delta = 0i32;
+        let mut follow_delta = 0i32;
+        if let Some(arr) = self.db.produce_select_items.get(produce_id) {
+            if let Some(ch) = arr.get(selected_item) {
+                if ch.item_idx >= 0 {
+                    if let Some(it) = self.db.produce_items.get(ch.item_idx as usize) {
+                        love_delta += it.love_delta;
+                        follow_delta += it.follow_delta;
+                    }
+                }
+            }
+        }
+        if has_touch {
+            if let Some(arr) = self.db.produce_touch_items.get(produce_id) {
+                if let Some(ch) = arr.get(selected_touch) {
+                    if ch.item_idx >= 0 {
+                        if let Some(it) = self.db.produce_items.get(ch.item_idx as usize) {
+                            love_delta += it.love_delta;
+                            follow_delta += it.follow_delta;
+                        }
+                    }
+                }
+            }
+        }
+        self.flags.insert(152, love_delta);
+        self.flags.insert(153, follow_delta);
+        self.overlay = OverlayState::None;
+        self.val_int = selected_item as i32;
+        self.val_is_str = false;
+    }
+
+    /// Incrementally append an `AddMessage` fragment matching native `CMessageWindow::AddMessage` (`0x694060`/`0x6cc180`):
+    /// preserves `revealed_chars`, `next_event_token_idx`, active voice, and updates the last BackLog entry in-place.
+    fn append_message(&mut self, more: String) {
+        if more.is_empty() {
+            return;
+        }
+        let prev_char_count = self.message.parsed.total_chars;
+        let new_voice = append_message_segment(
+            &mut self.message.parsed,
+            &more,
+            &self.player_names,
+            &self.player_name_changed,
+        );
+        self.message.raw_message.push_str(&more);
+
+        let backlog_only_dummy = !self.message.window_open && self.message.parsed.has_d_tag;
+        if !backlog_only_dummy
+            && !self.message.parsed.text.is_empty()
+            && self.faded_out_black
+            && !self.transition.is_active()
+        {
+            self.faded_out_black = false;
+        }
+        if !backlog_only_dummy {
+            if let Some(vid) = new_voice {
+                self.play_voice_file(&vid);
+            }
+        }
+
+        // Preserve already-revealed chars from the preceding segment; clamp up to at least prev_char_count
+        // if the user or instant-reveal already finished the prior segment.
+        let speed = self
+            .message
+            .parsed
+            .text_speed_override
+            .unwrap_or(self.persistent.config.text_speed);
+        let already_fast = self.message.is_already_read && self.config_opt("msg_chk_21", 0) != 0;
+        let instant = backlog_only_dummy
+            || speed >= 32
+            || already_fast
+            || self.skip_mode
+            || self.ctrl_held
+            || self.message.instant_reveal_active;
+        if instant {
+            self.message.revealed_chars = self.message.parsed.total_chars as f32;
+        } else if self.message.revealed_chars < prev_char_count as f32 {
+            // Keep typing smoothly from wherever revealed_chars currently is!
+        }
+        self.message.windowless_active =
+            !backlog_only_dummy && !self.message.window_open && !self.message.parsed.text.is_empty();
+        self.message.waiting_click = !self.message.parsed.no_wait || backlog_only_dummy;
+        self.auto_timer_ms = 0.0;
+        self.process_message_inline_events(instant);
+
+        // Update the last BackLog entry in-place (matching SEIFUKU2.exe 0x6940dc..0x69410b)
+        if !self.message.parsed.text.is_empty() {
+            if let Some(last) = self.backlog.last_mut() {
+                last.text = self.message.parsed.text.clone();
+                if last.voice_id.is_empty() && !self.message.parsed.voice_id.is_empty() {
+                    last.voice_id = self.message.parsed.voice_id.clone();
+                }
+            } else {
+                let snap = self.create_save_data(999);
+                self.backlog.push(BackLogEntry {
+                    speaker: self.message.parsed.speaker.clone(),
+                    text: self.message.parsed.text.clone(),
+                    voice_id: self.message.parsed.voice_id.clone(),
+                    face_file: self.message.face_file.clone(),
+                    char_no: self.message.char_no,
+                    snapshot: Some(Box::new(snap)),
+                });
             }
         }
     }
@@ -10412,6 +11755,7 @@ impl NexasVm {
         };
         self.message.pause_timer_ms = 0.0;
         self.message.mid_wait_click = false;
+        self.message.mid_wait_is_page = false;
         self.message.next_event_token_idx = 0;
         self.message.instant_reveal_active = false;
         let bl_speaker = parsed.speaker.clone();
@@ -10464,7 +11808,7 @@ impl NexasVm {
         let (bx, by, zoom) = custom_pos.unwrap_or((sp.x as f32, sp.y as f32, 100.0));
         let existing_same_char = self
             .stands
-            .get(&slot)
+            .get(&pk(self.cur_plane, slot))
             .filter(|e| !e.delete_on_fade_end && e.char_no == def.char_no && move_dir == 0)
             .cloned();
 
@@ -10538,7 +11882,7 @@ impl NexasVm {
                 self.wait_stand_pos = slot;
             }
         }
-        self.stands.insert(slot, st);
+        self.stands.insert(pk(self.cur_plane, slot), st);
     }
 }
 
@@ -10638,6 +11982,24 @@ impl AssetMetrics for CpuAssetMetrics {
     }
 }
 
+/// C `atoi` / `strtol` style integer parser for VM opcode 68 (`StrToInt`).
+fn parse_c_int(s: &str) -> i32 {
+    let t = s.trim_start();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        return i32::from_str_radix(&digits, 16).unwrap_or(0);
+    }
+    let mut end = 0usize;
+    let bytes = t.as_bytes();
+    if !bytes.is_empty() && (bytes[0] == b'-' || bytes[0] == b'+') {
+        end = 1;
+    }
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    t[..end].parse::<i32>().unwrap_or(0)
+}
+
 /// Extract pixel height from NeXAS `.fnt` resource names such as
 /// `"源真ゴシック等幅Normal_30x30.fnt"`, `"system24b.fnt"`, `"systemascii16.fnt"`.
 fn parse_fnt_size_px(font_spec: &str) -> Option<i32> {
@@ -10674,4 +12036,179 @@ fn parse_fnt_size_px(font_spec: &str) -> Option<i32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexas_assets::TextEncoding;
+
+    fn dummy_vm() -> NexasVm {
+        let dir = std::env::temp_dir().join("nexegs_vm_unit_dummy");
+        let _ = std::fs::create_dir_all(&dir);
+        let vfs = Arc::new(NexasVfs::open(&dir, TextEncoding::Auto).expect("open empty VFS"));
+        let db = Arc::new(GameDatabase::load_all(&vfs));
+        let audio = Arc::new(Mutex::new(AudioMixer::default()));
+        let saves = SaveManager::new(dir.join("saves"));
+        NexasVm::new(vfs, db, audio, saves)
+    }
+
+    #[test]
+    fn test_vm_opcodes_bitwise_shift_dynamic_assign_strconv_and_clamps() {
+        let mut vm = dummy_vm();
+        let mut m = NullMetrics;
+        let strs = vec!["-42px".to_owned(), "0x1A".to_owned()];
+
+        // op 19 BitXor: 0b1100 ^ 0b1010 = 0b0110 (6)
+        vm.execute_op_with_strs(0, 0b1100, false, &strs, &mut m);
+        vm.execute_op_with_strs(4, 0, false, &strs, &mut m);
+        vm.execute_op_with_strs(0, 0b1010, false, &strs, &mut m);
+        vm.execute_op_with_strs(6, 1, false, &strs, &mut m);
+        vm.execute_op_with_strs(19, 0, false, &strs, &mut m);
+        assert_eq!(vm.val_int, 6);
+
+        // op 20 BitNot: ~6 = -7
+        vm.execute_op_with_strs(20, 0, false, &strs, &mut m);
+        assert_eq!(vm.val_int, !6);
+
+        // op 46 Shl: 3 << 4 = 48
+        vm.execute_op_with_strs(0, 3, false, &strs, &mut m);
+        vm.execute_op_with_strs(4, 0, false, &strs, &mut m);
+        vm.execute_op_with_strs(0, 4, false, &strs, &mut m);
+        vm.execute_op_with_strs(6, 1, false, &strs, &mut m);
+        vm.execute_op_with_strs(46, 0, false, &strs, &mut m);
+        assert_eq!(vm.val_int, 48);
+
+        // op 45 Shr (arithmetic): (-16) >> 2 = -4
+        vm.execute_op_with_strs(0, -16, false, &strs, &mut m);
+        vm.execute_op_with_strs(4, 0, false, &strs, &mut m);
+        vm.execute_op_with_strs(0, 2, false, &strs, &mut m);
+        vm.execute_op_with_strs(6, 1, false, &strs, &mut m);
+        vm.execute_op_with_strs(45, 0, false, &strs, &mut m);
+        assert_eq!(vm.val_int, -4);
+
+        // op 47 ShrUnsigned (logical): (-16u32) >> 2 = 0x3FFFFFFC
+        vm.execute_op_with_strs(0, -16, false, &strs, &mut m);
+        vm.execute_op_with_strs(4, 0, false, &strs, &mut m);
+        vm.execute_op_with_strs(0, 2, false, &strs, &mut m);
+        vm.execute_op_with_strs(6, 1, false, &strs, &mut m);
+        vm.execute_op_with_strs(47, 0, false, &strs, &mut m);
+        assert_eq!(vm.val_int, ((-16i32 as u32) >> 2) as i32);
+
+        // op 48 AddAssign with dynamic index (arg == -1): local[2] = 10; local[2] += 7 -> 17
+        vm.cur_ints = vec![0, 0, 10];
+        vm.execute_op_with_strs(0, 7, false, &strs, &mut m); // rhs = 7
+        vm.execute_op_with_strs(4, 0, false, &strs, &mut m); // push rhs
+        vm.execute_op_with_strs(0, 2, false, &strs, &mut m); // val = index 2
+        vm.execute_op_with_strs(6, 1, false, &strs, &mut m); // tmp = rhs 7
+        vm.execute_op_with_strs(48, -1, false, &strs, &mut m);
+        assert_eq!(vm.cur_ints[2], 17);
+
+        // op 63 IntToStr (arg == 0 and arg == 1)
+        vm.val_int = 1234;
+        vm.val_is_str = false;
+        vm.execute_op_with_strs(63, 0, false, &strs, &mut m);
+        assert!(vm.val_is_str && vm.val_str == "1234");
+        vm.tmp_int = -99;
+        vm.tmp_is_str = false;
+        vm.execute_op_with_strs(63, 1, false, &strs, &mut m);
+        assert!(vm.tmp_is_str && vm.tmp_str == "-99");
+
+        // op 68 StrToInt (decimal & hex prefix)
+        vm.val_str = "-42px".to_owned();
+        vm.val_is_str = true;
+        vm.execute_op_with_strs(68, 0, false, &strs, &mut m);
+        assert!(!vm.val_is_str && vm.val_int == -42);
+        vm.tmp_str = "0x1A".to_owned();
+        vm.tmp_is_str = true;
+        vm.execute_op_with_strs(68, 1, false, &strs, &mut m);
+        assert!(!vm.tmp_is_str && vm.tmp_int == 26);
+
+        // op 71/72/73 clamps & relative flag keyed by param_stack.len() after op 5
+        vm.param_stack.clear();
+        vm.param_min_clamps.clear();
+        vm.param_max_clamps.clear();
+        vm.param_is_relative.clear();
+        vm.val_int = 250;
+        vm.val_is_str = false;
+        vm.execute_op_with_strs(5, 0, false, &strs, &mut m); // push arg -> len=1
+        vm.val_int = 0;
+        vm.execute_op_with_strs(71, 0, false, &strs, &mut m); // min=0 for p_key=1
+        vm.val_int = 100;
+        vm.execute_op_with_strs(72, 0, false, &strs, &mut m); // max=100 for p_key=1
+        vm.execute_op_with_strs(73, 0, false, &strs, &mut m); // relative flag for p_key=1
+        assert_eq!(vm.param_min_clamps.get(&1), Some(&0));
+        assert_eq!(vm.param_max_clamps.get(&1), Some(&100));
+        assert_eq!(vm.param_is_relative.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn test_add_message_preserves_reveal_backlog_and_voice() {
+        let mut vm = dummy_vm();
+        vm.persistent.config.text_speed = 16; // non-instant reveal
+        vm.message.window_open = true;
+        vm.set_message(0, -1, "Hina".to_owned(), "@v1001「Hello@e".to_owned(), false);
+        assert_eq!(vm.message.parsed.text, "「Hello");
+        assert_eq!(vm.message.parsed.voice_id, "1001");
+        assert!(vm.message.parsed.auto_advance_on_end);
+        assert_eq!(vm.backlog.len(), 1);
+        vm.message.revealed_chars = 6.0;
+
+        // Append second fragment without @v -> must NOT reset revealed_chars, duplicate backlog, or clear voice_id
+        vm.append_message(" world!」".to_owned());
+        assert_eq!(vm.message.parsed.text, "「Hello world!」");
+        assert_eq!(vm.message.parsed.voice_id, "1001");
+        assert_eq!(vm.message.revealed_chars, 6.0, "AddMessage must preserve already-revealed chars");
+        assert_eq!(vm.backlog.len(), 1, "AddMessage must update last BackLog entry in-place");
+        assert_eq!(vm.backlog[0].text, "「Hello world!」");
+        assert!(!vm.message.parsed.auto_advance_on_end, "appended fragment without @e clears @e");
+    }
+
+    #[test]
+    fn test_per_plane_isolation_moveplane_zoomcycle_and_relative_motion() {
+        let mut vm = dummy_vm();
+        let mut m = NullMetrics;
+        let sv = |i: i32| StackVal { int_val: i, str_val: String::new(), is_str: false, is_relative: false };
+        let sv_rel = |i: i32| StackVal { int_val: i, str_val: String::new(), is_str: false, is_relative: true };
+        let ss = |s: &str| StackVal { int_val: 0, str_val: s.to_owned(), is_str: true, is_relative: false };
+
+        // Plane 0: Object 1000 border + Scroll(-50, 0)
+        vm.invoke_builtin(FuncId::SetPlane, &[sv(0)], &mut m);
+        vm.invoke_builtin(FuncId::SetObject, &[sv(1000), ss("border.png"), sv(0), sv(0), sv(0x0801)], &mut m);
+        vm.invoke_builtin(FuncId::Scroll, &[sv(0), sv(-50), sv(0), sv(0)], &mut m);
+
+        // Plane 1: MovePlane(+425, -30) -> SetVisual -> Object 1000 mask -> Scroll(-800, 80)
+        vm.invoke_builtin(FuncId::SetPlane, &[sv(1)], &mut m);
+        vm.invoke_builtin(FuncId::MovePlane, &[sv(0), sv(425), sv(-30), sv(0)], &mut m);
+        vm.invoke_builtin(FuncId::SetVisual, &[sv(0)], &mut m);
+        vm.invoke_builtin(FuncId::SetObject, &[sv(1000), ss("mask.png"), sv(0), sv(0), sv(0x2800)], &mut m);
+        vm.invoke_builtin(FuncId::Scroll, &[sv(0), sv(-800), sv(80), sv(0)], &mut m);
+
+        // Plane 0 border & scroll MUST remain intact; Plane 1 MovePlane MUST survive SetVisual!
+        assert!(vm.objects.contains_key(&pk(0, 1000)));
+        assert!(vm.objects.contains_key(&pk(1, 1000)));
+        assert!((vm.planes[&0].scroll_x.value() - (-50.0)).abs() < 0.01);
+        assert!((vm.planes[&1].scroll_x.value() - (-800.0)).abs() < 0.01);
+        assert!((vm.planes[&1].plane_x.value() - 425.0).abs() < 0.01);
+        assert!((vm.planes[&1].plane_y.value() - (-30.0)).abs() < 0.01);
+
+        // ZoomCycleObject arg order: (id, time, sx0=75, sy0=85, sx1=100, sy1=100)
+        vm.invoke_builtin(FuncId::ZoomCycleObject, &[sv(1000), sv(40), sv(75), sv(85), sv(100), sv(100)], &mut m);
+        let o1 = &vm.objects[&pk(1, 1000)];
+        assert!((o1.zoom_cycle_x.start_val - 75.0).abs() < 0.01);
+        assert!((o1.zoom_cycle_x.end_val - 100.0).abs() < 0.01);
+        assert!((o1.zoom_cycle_y.start_val - 85.0).abs() < 0.01);
+        assert!((o1.zoom_cycle_y.end_val - 100.0).abs() < 0.01);
+
+        // Relative @ motion with task chaining on Plane 1 Object 1000: 0 -> @+20 -> @-20
+        vm.invoke_builtin(FuncId::MoveObject, &[sv(1000), sv(10), sv_rel(0), sv_rel(20), sv(1), sv(0)], &mut m);
+        vm.invoke_builtin(FuncId::MoveObject, &[sv(1000), sv(10), sv_rel(0), sv_rel(-20), sv(1), sv(0)], &mut m);
+        assert!((vm.objects[&pk(1, 1000)].y.final_target() - 0.0).abs() < 0.01);
+        assert_eq!(vm.objects[&pk(1, 1000)].y.queue.len(), 1);
+
+        // DelPlane(1) deletes ONLY Plane 1 objects, keeping Plane 0 intact
+        vm.invoke_builtin(FuncId::DelPlane, &[sv(1)], &mut m);
+        assert!(vm.objects.contains_key(&pk(0, 1000)));
+        assert!(!vm.objects.contains_key(&pk(1, 1000)));
+    }
 }

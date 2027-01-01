@@ -56,14 +56,12 @@ impl NexasEngine {
         game_dir: P,
         save_dir: Option<PathBuf>,
         encoding: TextEncoding,
-        preferred_script_pack: Option<&str>,
         initial_surface: Option<(wgpu::Instance, wgpu::Surface<'static>, u32, u32)>,
     ) -> Result<Self, String> {
         Self::open_with_backend(
             game_dir,
             save_dir,
             encoding,
-            preferred_script_pack,
             RenderBackend::Auto,
             initial_surface,
         )
@@ -73,22 +71,21 @@ impl NexasEngine {
         game_dir: P,
         save_dir: Option<PathBuf>,
         encoding: TextEncoding,
-        preferred_script_pack: Option<&str>,
         render_backend: RenderBackend,
         initial_surface: Option<(wgpu::Instance, wgpu::Surface<'static>, u32, u32)>,
     ) -> Result<Self, String> {
-        let vfs = Arc::new(
-            NexasVfs::open(&game_dir, encoding, preferred_script_pack)
+        let base_vfs = Arc::new(
+            NexasVfs::open(&game_dir, encoding)
                 .map_err(|e| format!("Failed to open VFS: {e}"))?,
         );
-        if !vfs.exists("system.dat") && !vfs.exists("system.datu8") {
+        if !base_vfs.exists("system.dat") && !base_vfs.exists("system.datu8") {
             return Err(format!(
                 "No NeXAS system.dat / system.datu8 found in {}",
                 game_dir.as_ref().display()
             ));
         }
 
-        let db = Arc::new(GameDatabase::load_all(&vfs));
+        let base_db = Arc::new(GameDatabase::load_all(&base_vfs));
         let final_save_dir = save_dir.unwrap_or_else(|| {
             // Check <GameDir>/Save (case-insensitively on Unix/Android) first
             let local_save = game_dir.as_ref().join("Save");
@@ -109,11 +106,11 @@ impl NexasEngine {
             // On Windows desktop, fall back to the native PC Documents\<save_folder_name>\Save
             // directory (parsed directly from system.dat col 12) when it already exists.
             #[cfg(windows)]
-            if !db.ui.save_folder_name.is_empty() {
+            if !base_db.ui.save_folder_name.is_empty() {
                 if let Ok(profile) = std::env::var("USERPROFILE") {
                     let docs_save = PathBuf::from(profile)
                         .join("Documents")
-                        .join(&db.ui.save_folder_name)
+                        .join(&base_db.ui.save_folder_name)
                         .join("Save");
                     if docs_save.is_dir() {
                         return docs_save;
@@ -122,7 +119,30 @@ impl NexasEngine {
             }
             local_save
         });
-        let saves = SaveManager::new_with_game(final_save_dir, Arc::clone(&vfs), Arc::clone(&db));
+
+        // Peek persisted native UI language (SetLanguageConfigUI / ButtonLanguage.dat) so VFS
+        // mounts <Pack>-<lang>.pac overlays and .lngt tables natively when non-JP was selected.
+        let probe_saves = SaveManager::new_with_game(
+            final_save_dir.clone(),
+            Arc::clone(&base_vfs),
+            Arc::clone(&base_db),
+        );
+        let saved_ui_lang = probe_saves.load_global().config.ui_language.max(1);
+        let (vfs, db, saves) = if saved_ui_lang != nexas_assets::LANGUAGE_JP {
+            let lang_vfs = Arc::new(
+                NexasVfs::open_with_language(&game_dir, encoding, saved_ui_lang)
+                    .map_err(|e| format!("Failed to open localized VFS: {e}"))?,
+            );
+            let lang_db = Arc::new(GameDatabase::load_all(&lang_vfs));
+            let lang_saves = SaveManager::new_with_game(
+                final_save_dir,
+                Arc::clone(&lang_vfs),
+                Arc::clone(&lang_db),
+            );
+            (lang_vfs, lang_db, lang_saves)
+        } else {
+            (base_vfs, base_db, probe_saves)
+        };
         let audio = Arc::new(Mutex::new(AudioMixer::default()));
         let font = FontSystem::load(&vfs, &db);
         let renderer = WgpuRenderer::new_with_backend(
@@ -156,6 +176,19 @@ impl NexasEngine {
 
     pub fn step(&mut self, dt_ms: f32) {
         self.vm.step(dt_ms, &mut self.renderer);
+
+        if let Some(new_lang) = self.vm.pending_ui_language_reload.take() {
+            let root = self.vm.vfs.root_dir().to_path_buf();
+            let enc = self.vm.vfs.encoding();
+            if let Ok(new_vfs) = NexasVfs::open_with_language(&root, enc, new_lang) {
+                let new_vfs = Arc::new(new_vfs);
+                let new_db = Arc::new(GameDatabase::load_all(&new_vfs));
+                self.font = FontSystem::load(&new_vfs, &new_db);
+                self.renderer.replace_vfs(Arc::clone(&new_vfs));
+                self.vm.vfs = new_vfs;
+                self.vm.db = new_db;
+            }
+        }
 
         // Fulfill any pending save request with a real GPU-rendered thumbnail.
         if let Some(slot) = self.vm.pending_save_slot.take() {

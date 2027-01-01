@@ -44,7 +44,6 @@ public final class NativeEngine {
             String gameDir,
             String saveDir,
             String encoding,
-            String scriptPack,
             String renderer,
             boolean cursorMode,
             float cursorSpeed

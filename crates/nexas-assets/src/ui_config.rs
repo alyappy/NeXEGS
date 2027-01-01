@@ -106,6 +106,21 @@ pub struct UiButtonExDef {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct UiButtonLangDef {
+    pub btn_type: i32,
+    pub config_tab: i32,
+    pub slt_type: i32,
+    pub lang_id: i32,
+    pub x: i32,
+    pub y: i32,
+    pub slider_width: i32,
+    pub anim_normal: i32,
+    pub anim_off: i32,
+    pub anim_cursor: i32,
+    pub help: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AdvSampleConfig {
     pub win_type: i32,
     pub x: i32,
@@ -476,6 +491,8 @@ pub struct NativeUiConfig {
     pub config_sections: Vec<Vec<UiButtonDef>>,
     /// Extra config buttons from `buttonex.dat` / `buttonex.datu8`
     pub button_ex: Vec<UiButtonExDef>,
+    /// Native UI language buttons from `buttonlanguage.dat` (`Config/buttonlanguage.def`)
+    pub button_language: Vec<UiButtonLangDef>,
     pub scroll_bar_buttons: Vec<UiButtonDef>,
     pub control_bar_buttons: Vec<UiButtonDef>,
     pub save_bar_buttons: Vec<UiButtonDef>,
@@ -744,6 +761,7 @@ impl Default for NativeUiConfig {
             button_categories: Vec::new(),
             config_sections: Vec::new(),
             button_ex: Vec::new(),
+            button_language: Vec::new(),
             scroll_bar_buttons: Vec::new(),
             control_bar_buttons: Vec::new(),
             save_bar_buttons: Vec::new(),
@@ -1098,6 +1116,44 @@ impl NativeUiConfig {
                         self.face_x = sys.get_int(0, fp + 57, -1);
                         self.face_y = sys.get_int(0, fp + 58, 0);
                         self.show_name_in_simple = sys.get_int(0, npc - 1, 1) != 0;
+                    } else if delta >= 40 {
+                        // 2021 transitional schema (e.g. Keiken Zero, 971 cols, delta=45):
+                        // adds novel_win/novel_text/novel_icons without 4-pattern window arrays.
+                        self.kinsoku = sys.get_int(0, fp + 1, 1) != 0;
+                        self.auto_indent = sys.get_int(0, fp + 2, 1) != 0;
+                        self.normal_win_anim[0][0] = sys.get_int(0, fp + 4, -1);
+                        self.normal_win_anim[0][1] = sys.get_int(0, fp + 5, -1);
+                        self.simple_win_anim[0][0] = sys.get_int(0, fp + 6, -1);
+                        self.simple_win_anim[0][1] = sys.get_int(0, fp + 7, -1);
+                        self.novel_win_anim[0][0] = sys.get_int(0, fp + 8, -1);
+                        self.novel_win_anim[0][1] = sys.get_int(0, fp + 9, -1);
+                        self.msg_line_anim = sys.get_int(0, fp + 10, -1);
+                        self.msg_win_x = sys.get_int(0, fp + 11, 0);
+                        self.msg_win_y = sys.get_int(0, fp + 12, screen_h - 270);
+                        self.novel_win_x = sys.get_int(0, fp + 13, 0);
+                        self.novel_win_y = sys.get_int(0, fp + 14, 0);
+                        self.msg_text_x = sys.get_int(0, fp + 15, 360);
+                        self.msg_text_y = sys.get_int(0, fp + 16, 40);
+                        self.novel_text_x = sys.get_int(0, fp + 17, 100);
+                        self.novel_text_y = sys.get_int(0, fp + 18, 100);
+                        self.msg_text_width = sys.get_int(0, fp + 19, screen_w - 500);
+                        self.novel_text_width = sys.get_int(0, fp + 20, screen_w - 240);
+                        self.ruby_top_margin = sys.get_int(0, fp + 21, 18);
+                        self.novel_msg_margin = sys.get_int(0, fp + 22, 12);
+                        self.wait_icon_normal_anim = sys.get_int(0, fp + 24, -1);
+                        self.wait_icon_read_anim = sys.get_int(0, fp + 25, -1);
+                        self.wait_icon_enter_anim = sys.get_int(0, fp + 26, -1);
+                        self.wait_icon_x = sys.get_int(0, fp + 27, 0);
+                        self.wait_icon_y = sys.get_int(0, fp + 28, 0);
+                        self.already_mark_anim = sys.get_int(0, fp + 29, -1);
+                        self.already_mark_x = sys.get_int(0, fp + 30, 0);
+                        self.already_mark_y = sys.get_int(0, fp + 31, 0);
+                        self.novel_next_icon_anim = sys.get_int(0, fp + 32, -1);
+                        self.novel_page_icon_anim = sys.get_int(0, fp + 33, -1);
+                        self.face_frame_anim = sys.get_int(0, fp + 36, -1);
+                        self.face_x = sys.get_int(0, fp + 37, -1);
+                        self.face_y = sys.get_int(0, fp + 38, 0);
+                        self.show_name_in_simple = sys.get_int(0, npc - 1, 0) != 0;
                     } else {
                         self.kinsoku = sys.get_int(0, fp + 1, 1) != 0;
                         self.auto_indent = sys.get_int(0, fp + 2, 1) != 0;
@@ -1385,52 +1441,122 @@ impl NativeUiConfig {
 
     fn parse_select_menu_and_title_bars(&mut self, sys: &DatTable, num_cols: usize) {
         let mut sample_end = None;
-        for c in 450..num_cols.saturating_sub(6) {
-            if (0..7).all(|k| sys.is_string_col(c + k)) {
+        let scan_start = if num_cols < 900 { 120 } else { 450 };
+        for c in scan_start..num_cols.saturating_sub(7) {
+            let prev_is_int = c == 0 || !sys.is_string_col(c - 1);
+            let next_is_int = !sys.is_string_col(c + 7);
+            if prev_is_int && next_is_int && (0..7).all(|k| sys.is_string_col(c + k)) {
                 sample_end = Some(c + 6);
                 break;
             }
         }
-        let Some(se) = sample_end else {
-            return;
+
+        // Helper: find SelectMenu (6 sequential anims + min_w + step_y) and optional HelpChip (9 sequential anims)
+        let find_select_and_help = |start: usize, end: usize, require_help: bool| -> Option<(usize, Option<usize>)> {
+            let lim = end.min(num_cols.saturating_sub(8));
+            for c in start..lim {
+                let a0 = sys.get_int(0, c, -999);
+                if !(0..=600).contains(&a0) {
+                    continue;
+                }
+                if !(1..6).all(|k| sys.get_int(0, c + k, -999) == a0 + k as i32) {
+                    continue;
+                }
+                let min_w = sys.get_int(0, c + 6, 0);
+                let step_y = sys.get_int(0, c + 7, 0);
+                if !(120..=1200).contains(&min_w) || !(24..=250).contains(&step_y) {
+                    continue;
+                }
+                let mut help_col = None;
+                for off in [8usize, 9] {
+                    if c + off + 8 < num_cols {
+                        let h0 = sys.get_int(0, c + off, -999);
+                        if (0..=600).contains(&h0)
+                            && (1..9).all(|k| sys.get_int(0, c + off + k, -999) == h0 + k as i32)
+                        {
+                            help_col = Some(c + off);
+                            break;
+                        }
+                    }
+                }
+                if !require_help || help_col.is_some() {
+                    return Some((c, help_col));
+                }
+            }
+            None
         };
 
-        // Parse ADV Display Sample block directly preceding the 7 sample strings (Config/system.def lines 783..802)
-        if let Some(s0) = se.checked_sub(6) {
-            self.adv_sample.speaker = sys.get_string(0, s0, "").trim().to_owned();
-            self.adv_sample.message = sys.get_string(0, s0 + 1, "").trim().to_owned();
-            for k in 0..5 {
-                self.adv_sample.sample_messages[k] = sys.get_string(0, s0 + 2 + k, "").trim().to_owned();
-            }
-            if s0 >= 15 {
-                let b = s0 - 15;
-                // Modern schema (15 ints): [win_type, x, y, w, h, prio, bg_vis, st0, pos0, st1, pos1, st2, pos2, st3, pos3]
-                // Legacy schema (Aonatsu, 13 ints shifted): [x=684, y=101, w=545, h=307, bg=756, st0=380, pos0=107, -1..]
-                let cw = sys.get_int(0, b + 3, 0);
-                let ch = sys.get_int(0, b + 4, 0);
-                if (200..=1600).contains(&cw) && (120..=900).contains(&ch) {
-                    self.adv_sample.win_type = sys.get_int(0, b, 0);
-                    self.adv_sample.x = sys.get_int(0, b + 1, 0);
-                    self.adv_sample.y = sys.get_int(0, b + 2, 0);
-                    self.adv_sample.width = cw;
-                    self.adv_sample.height = ch;
-                    self.adv_sample.prio_fix = sys.get_int(0, b + 5, 0) != 0;
-                    self.adv_sample.bg_visual_no = sys.get_int(0, b + 6, -1);
-                    for k in 0..4 {
-                        self.adv_sample.stands[k] = (
-                            sys.get_int(0, b + 7 + k * 2, -1),
-                            sys.get_int(0, b + 8 + k * 2, -1),
-                        );
+        let (sel_match, virtual_se) = if let Some(se) = sample_end {
+            // Parse ADV Display Sample strings & preceding 15 ints (Config/system.def lines 783..802)
+            if let Some(s0) = se.checked_sub(6) {
+                self.adv_sample.speaker = sys.get_string(0, s0, "").trim().to_owned();
+                self.adv_sample.message = sys.get_string(0, s0 + 1, "").trim().to_owned();
+                for k in 0..5 {
+                    self.adv_sample.sample_messages[k] =
+                        sys.get_string(0, s0 + 2 + k, "").trim().to_owned();
+                }
+                if s0 >= 15 {
+                    let b = s0 - 15;
+                    // Modern schema (15 ints): [win_type, x, y, w, h, prio, bg_vis, st0, pos0, st1, pos1, st2, pos2, st3, pos3]
+                    // Legacy schema (Aonatsu, 13 ints shifted): [x=684, y=101, w=545, h=307, bg=756, st0=380, pos0=107, -1..]
+                    let cw = sys.get_int(0, b + 3, 0);
+                    let ch = sys.get_int(0, b + 4, 0);
+                    if (200..=1600).contains(&cw) && (120..=900).contains(&ch) {
+                        self.adv_sample.win_type = sys.get_int(0, b, 0);
+                        self.adv_sample.x = sys.get_int(0, b + 1, 0);
+                        self.adv_sample.y = sys.get_int(0, b + 2, 0);
+                        self.adv_sample.width = cw;
+                        self.adv_sample.height = ch;
+                        self.adv_sample.prio_fix = sys.get_int(0, b + 5, 0) != 0;
+                        self.adv_sample.bg_visual_no = sys.get_int(0, b + 6, -1);
+                        for k in 0..4 {
+                            self.adv_sample.stands[k] = (
+                                sys.get_int(0, b + 7 + k * 2, -1),
+                                sys.get_int(0, b + 8 + k * 2, -1),
+                            );
+                        }
+                    } else {
+                        let lw = sys.get_int(0, b + 4, 0);
+                        let lh = sys.get_int(0, b + 5, 0);
+                        if (200..=1200).contains(&lw) && (120..=700).contains(&lh) {
+                            self.adv_sample.win_type = 0;
+                            self.adv_sample.x = sys.get_int(0, b + 2, 0);
+                            self.adv_sample.y = sys.get_int(0, b + 3, 0);
+                            self.adv_sample.width = lw;
+                            self.adv_sample.height = lh;
+                            self.adv_sample.bg_visual_no = sys.get_int(0, b + 6, -1);
+                            for k in 0..4 {
+                                self.adv_sample.stands[k] = (
+                                    sys.get_int(0, b + 7 + k * 2, -1),
+                                    sys.get_int(0, b + 8 + k * 2, -1),
+                                );
+                            }
+                        }
                     }
-                } else {
-                    let lw = sys.get_int(0, b + 4, 0);
-                    let lh = sys.get_int(0, b + 5, 0);
-                    if (200..=1200).contains(&lw) && (120..=700).contains(&lh) {
-                        self.adv_sample.win_type = 0;
-                        self.adv_sample.x = sys.get_int(0, b + 2, 0);
-                        self.adv_sample.y = sys.get_int(0, b + 3, 0);
-                        self.adv_sample.width = lw;
-                        self.adv_sample.height = lh;
+                }
+            }
+            // Start searching for SelectMenu at se + 25 (past ConfigMenu + TitleBar) so legacy games
+            // like Aonatsu never mis-match ConfigMenu[115..120] as SelectMenu.
+            (find_select_and_help(se + 25, se + 70, false), Some(se))
+        } else {
+            // Some builds (e.g. AQUARIUM) omit the 7 inline ADV sample strings from System.dat
+            // (moving sample text to .lngt / ConfigString) while keeping the exact SelectMenu +
+            // HelpChip + ExtraMode int layout directly after ConfigMenu.
+            let found = find_select_and_help(scan_start, num_cols.saturating_sub(16), true);
+            let vse = found.and_then(|(sel_c, _)| {
+                let se_cand = sel_c.checked_sub(35)?;
+                // Verify ConfigMenu anims at se_cand + 10..18 and ADV Sample ints at se_cand - 14
+                if se_cand >= 14 {
+                    let b = se_cand - 14;
+                    let cw = sys.get_int(0, b + 3, 0);
+                    let ch = sys.get_int(0, b + 4, 0);
+                    if (200..=1600).contains(&cw) && (120..=900).contains(&ch) {
+                        self.adv_sample.win_type = sys.get_int(0, b, 0);
+                        self.adv_sample.x = sys.get_int(0, b + 1, 0);
+                        self.adv_sample.y = sys.get_int(0, b + 2, 0);
+                        self.adv_sample.width = cw;
+                        self.adv_sample.height = ch;
+                        self.adv_sample.prio_fix = sys.get_int(0, b + 5, 0) != 0;
                         self.adv_sample.bg_visual_no = sys.get_int(0, b + 6, -1);
                         for k in 0..4 {
                             self.adv_sample.stands[k] = (
@@ -1440,76 +1566,57 @@ impl NativeUiConfig {
                         }
                     }
                 }
-            }
-        }
+                Some(se_cand)
+            });
+            (found, vse)
+        };
 
         // ConfigMenu VoiceTab, FontColorDropDownList, and 9 tab background anims sit right after sample_end.
-        // sample_end = last of the 7 sample strings (col 596 in Seifuku, 598 in Seifuku 2.5, 595 in Nekura, 509 in Aonatsu):
+        // sample_end = last of the 7 sample strings (col 596 in Seifuku, 598 in Seifuku 2.5, 595 in Nekura, 509 in Aonatsu),
+        // or sel_c - 35 in stringless builds (col 587 in AQUARIUM):
         // +1: voice_tab_bar_anim, +2: voice_tab_x, +3: voice_tab_y, +4..5: voice_state,
         // +6..8: font_color_list_top/center/bottom, +9: command_button_anim, +10..18: config_menu_anims[0..9]
-        if se + 18 < num_cols {
-            self.voice_tab_bar_anim = sys.get_int(0, se + 1, -1);
-            self.voice_tab_x = sys.get_int(0, se + 2, 267);
-            self.voice_tab_y = sys.get_int(0, se + 3, 446);
-            self.font_color_list_anims[0] = sys.get_int(0, se + 6, -1);
-            self.font_color_list_anims[1] = sys.get_int(0, se + 7, -1);
-            self.font_color_list_anims[2] = sys.get_int(0, se + 8, -1);
-            for i in 0..9 {
-                if sys.is_int_col(se + 10 + i) {
-                    self.config_menu_anims[i] = sys.get_int(0, se + 10 + i, -1);
+        if let Some(se) = virtual_se {
+            if se + 18 < num_cols {
+                self.voice_tab_bar_anim = sys.get_int(0, se + 1, -1);
+                self.voice_tab_x = sys.get_int(0, se + 2, 267);
+                self.voice_tab_y = sys.get_int(0, se + 3, 446);
+                self.font_color_list_anims[0] = sys.get_int(0, se + 6, -1);
+                self.font_color_list_anims[1] = sys.get_int(0, se + 7, -1);
+                self.font_color_list_anims[2] = sys.get_int(0, se + 8, -1);
+                for i in 0..9 {
+                    if sys.is_int_col(se + 10 + i) {
+                        self.config_menu_anims[i] = sys.get_int(0, se + 10 + i, -1);
+                    }
                 }
             }
         }
 
-        // Start searching for SelectMenu at se + 25 (past ConfigMenu + TitleBar) so legacy games
-        // like Aonatsu never mis-match ConfigMenu[115..120] as SelectMenu.
-        let search_limit = (se + 70).min(num_cols.saturating_sub(8));
-        for c in (se + 25)..search_limit {
+        if let Some((c, help_col)) = sel_match {
             let a0 = sys.get_int(0, c, -999);
-            if !(0..=600).contains(&a0) {
-                continue;
-            }
-            if !(1..6).all(|k| sys.get_int(0, c + k, -999) == a0 + k as i32) {
-                continue;
-            }
             let min_w = sys.get_int(0, c + 6, 0);
             let step_y = sys.get_int(0, c + 7, 0);
-            if (120..=1200).contains(&min_w) && (24..=250).contains(&step_y) {
-                self.select_left_anim = a0;
-                self.select_center_anim = a0 + 1;
-                self.select_right_anim = a0 + 2;
-                self.select_sel_left_anim = a0 + 3;
-                self.select_sel_center_anim = a0 + 4;
-                self.select_sel_right_anim = a0 + 5;
-                self.select_min_width = min_w;
-                self.select_step_y = step_y;
-                for t in 0..8 {
-                    if let Some(tc) = c.checked_sub(8 - t) {
-                        if sys.is_int_col(tc) {
-                            self.title_bar_anims[t] = sys.get_int(0, tc, -1);
-                        }
+            self.select_left_anim = a0;
+            self.select_center_anim = a0 + 1;
+            self.select_right_anim = a0 + 2;
+            self.select_sel_left_anim = a0 + 3;
+            self.select_sel_center_anim = a0 + 4;
+            self.select_sel_right_anim = a0 + 5;
+            self.select_min_width = min_w;
+            self.select_step_y = step_y;
+            for t in 0..8 {
+                if let Some(tc) = c.checked_sub(8 - t) {
+                    if sys.is_int_col(tc) {
+                        self.title_bar_anims[t] = sys.get_int(0, tc, -1);
                     }
                 }
-                // HelpChip 9-slice anims sit right after SelectMenu (+8 in legacy Aonatsu, +9 in modern)
-                let mut help_col = None;
-                for off in [8usize, 9] {
-                    if c + off + 8 < num_cols {
-                        let h0 = sys.get_int(0, c + off, -999);
-                        if (0..=600).contains(&h0)
-                            && (1..9).all(|k| sys.get_int(0, c + off + k, -999) == h0 + k as i32)
-                        {
-                            for k in 0..9 {
-                                self.help_chip_anims[k] = h0 + k as i32;
-                            }
-                            help_col = Some(c + off);
-                            break;
-                        }
-                    }
+            }
+            if let Some(hc) = help_col {
+                let h0 = sys.get_int(0, hc, -999);
+                for k in 0..9 {
+                    self.help_chip_anims[k] = h0 + k as i32;
                 }
-                if let Some(hc) = help_col {
-                    self.parse_extra_mode_block(sys, hc, num_cols);
-                }
-                break;
+                self.parse_extra_mode_block(sys, hc, num_cols);
             }
         }
     }
@@ -2168,6 +2275,28 @@ impl NativeUiConfig {
                 anim_off: bex_tab.get_int(r, 9, -1),
                 anim_cursor: bex_tab.get_int(r, 10, -1),
                 help: bex_tab.get_string(r, 11, ""),
+            });
+        }
+    }
+
+    pub fn parse_button_language(&mut self, bl_tab: &DatTable) {
+        self.button_language.clear();
+        if bl_tab.col_count() < 11 {
+            return;
+        }
+        for r in 0..bl_tab.row_count() {
+            self.button_language.push(UiButtonLangDef {
+                btn_type: bl_tab.get_int(r, 0, 0),
+                config_tab: bl_tab.get_int(r, 1, 0),
+                slt_type: bl_tab.get_int(r, 2, 0),
+                lang_id: bl_tab.get_int(r, 3, 1),
+                x: bl_tab.get_int(r, 4, 0),
+                y: bl_tab.get_int(r, 5, 0),
+                slider_width: bl_tab.get_int(r, 6, -1),
+                anim_normal: bl_tab.get_int(r, 7, -1),
+                anim_off: bl_tab.get_int(r, 8, -1),
+                anim_cursor: bl_tab.get_int(r, 9, -1),
+                help: bl_tab.get_string(r, 10, ""),
             });
         }
     }

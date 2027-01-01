@@ -96,7 +96,6 @@ mod android_jni {
             "height": info.screen_height,
             "isUtf8": info.is_utf8,
             "encoding": info.detected_encoding.id(),
-            "scriptPacks": info.script_packs,
             "pacCount": info.pac_count,
             "entryCount": info.total_entries,
         })
@@ -111,7 +110,6 @@ mod android_jni {
         game_dir: JString<'_>,
         save_dir: JString<'_>,
         encoding: JString<'_>,
-        script_pack: JString<'_>,
         renderer_name: JString<'_>,
         cursor_mode: jboolean,
         cursor_speed: jfloat,
@@ -119,7 +117,6 @@ mod android_jni {
         let gdir = get_jstring(&mut env, game_dir);
         let sdir = get_jstring(&mut env, save_dir);
         let enc_str = get_jstring(&mut env, encoding);
-        let spack = get_jstring(&mut env, script_pack);
         let rend_str = get_jstring(&mut env, renderer_name);
 
         let enc = TextEncoding::from_name(&enc_str);
@@ -129,13 +126,8 @@ mod android_jni {
         } else {
             Some(PathBuf::from(sdir))
         };
-        let spack_opt = if spack.is_empty() {
-            None
-        } else {
-            Some(spack.as_str())
-        };
 
-        match NexasEngine::open_with_backend(&gdir, save_path, enc, spack_opt, backend, None) {
+        match NexasEngine::open_with_backend(&gdir, save_path, enc, backend, None) {
             Ok(mut engine) => {
                 log::info!(
                     "Opened {} with GPU backend {} (requested {:?})",

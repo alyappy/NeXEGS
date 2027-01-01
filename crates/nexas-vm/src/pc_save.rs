@@ -26,7 +26,7 @@ use nexas_script::NexasScript;
 
 use crate::save::{PersistentGlobalData, SaveSlotData, SaveSlotMeta};
 use crate::scene::{
-    ObjectKind, PlaneState, SceneObject, SceneSnapshot, ScreenEffects, StandState, Tween,
+    pk, ObjectKind, PlaneState, SceneObject, SceneSnapshot, ScreenEffects, StandState, Tween,
     FADE_ALPHA, FILTER_NORMAL,
 };
 
@@ -994,142 +994,154 @@ pub fn parse_pc_slot_chunks_only(
         }
     }
 
-    // Planes + Visual CG + Scroll
+    // Planes + Visual CG + per-plane Scroll
     let mut planes = BTreeMap::new();
-    let mut p0 = PlaneState::default();
-    let mut scroll_x = 0.0f32;
-    let mut scroll_y = 0.0f32;
-    if let Some(p_root) = state.child("プレーン").and_then(|n| n.child("0")) {
-        p0.visible = p_root.get_int("表示中か", 1) != 0;
-        p0.plane_x = Tween::constant(p_root.get_int("X座標", 0) as f32);
-        p0.plane_y = Tween::constant(p_root.get_int("Y座標", 0) as f32);
-        scroll_x = p_root.get_int("スクロールX座標", 0) as f32;
-        scroll_y = p_root.get_int("スクロールY座標", 0) as f32;
-    }
-    if let Some(v_root) = state.child("ビジュアルCG").and_then(|n| n.child("0")) {
-        let vis_no = v_root.get_int("番号", -1);
-        if vis_no >= 0 {
-            p0.visual_no = vis_no;
-            let mut vis_sx = 0;
-            let mut vis_sy = 0;
-            if let Some(v) = db.and_then(|d| d.visuals.get(vis_no as usize)) {
-                p0.base_file = v.base_file.clone();
-                p0.parts_file = v.parts_file.clone();
-                p0.parts_x = v.parts_x;
-                p0.parts_y = v.parts_y;
-                p0.visual_r = v.r;
-                p0.visual_g = v.g;
-                p0.visual_b = v.b;
-                p0.move_rate_x = if v.move_rate_x > 0 { v.move_rate_x } else { 100 };
-                p0.move_rate_y = if v.move_rate_y > 0 { v.move_rate_y } else { 100 };
-                vis_sx = v.scroll_x;
-                vis_sy = v.scroll_y;
-            }
-            p0.visual_scroll_x = -vis_sx as f32;
-            p0.visual_scroll_y = -vis_sy as f32;
-            p0.move_x = Tween::constant(v_root.get_int("X座標", 0) as f32);
-            p0.move_y = Tween::constant(v_root.get_int("Y座標", 0) as f32);
-            p0.zoom_x = Tween::constant(to_zoom_pct(v_root.get_int("X軸拡大率", zoom_default)));
-            p0.zoom_y = Tween::constant(to_zoom_pct(v_root.get_int("Y軸拡大率", zoom_default)));
-            p0.zoom_cx = v_root.get_int("X軸中心座標", screen_w / 2) as f32;
-            p0.zoom_cy = v_root.get_int("Y軸中心座標", screen_h / 2) as f32;
-            p0.filter = v_root.get_int("フィルタ", FILTER_NORMAL);
-            p0.filter_r = v_root.get_int("パラメータ1", 100);
-            p0.filter_g = v_root.get_int("パラメータ2", 100);
-            p0.filter_b = v_root.get_int("パラメータ3", 100);
-            let fp = v_root.get_int("描画パラメータ", 256);
-            p0.fade_param = Tween::constant(((fp as f32 / 256.0) * 100.0).clamp(0.0, 100.0));
-            p0.visible = true;
+    if let Some(p_all) = state.child("プレーン") {
+        for (pkey, p_node) in &p_all.children {
+            let Ok(pid) = pkey.parse::<i32>() else { continue };
+            let mut pl = PlaneState::default();
+            pl.visible = p_node.get_int("表示中か", 1) != 0;
+            pl.plane_x = Tween::constant(p_node.get_int("X座標", 0) as f32);
+            pl.plane_y = Tween::constant(p_node.get_int("Y座標", 0) as f32);
+            pl.scroll_x = Tween::constant(p_node.get_int("スクロールX座標", 0) as f32);
+            pl.scroll_y = Tween::constant(p_node.get_int("スクロールY座標", 0) as f32);
+            planes.insert(pid, pl);
         }
     }
-    planes.insert(0, p0);
+    planes.entry(0).or_default();
+    if let Some(v_all) = state.child("ビジュアルCG") {
+        for (pkey, v_root) in &v_all.children {
+            let Ok(pid) = pkey.parse::<i32>() else { continue };
+            let vis_no = v_root.get_int("番号", -1);
+            if vis_no >= 0 {
+                let pl = planes.entry(pid).or_default();
+                pl.visual_no = vis_no;
+                let mut vis_sx = 0;
+                let mut vis_sy = 0;
+                if let Some(v) = db.and_then(|d| d.visuals.get(vis_no as usize)) {
+                    pl.base_file = v.base_file.clone();
+                    pl.parts_file = v.parts_file.clone();
+                    pl.parts_x = v.parts_x;
+                    pl.parts_y = v.parts_y;
+                    pl.visual_r = v.r;
+                    pl.visual_g = v.g;
+                    pl.visual_b = v.b;
+                    pl.move_rate_x = if v.move_rate_x > 0 { v.move_rate_x } else { 100 };
+                    pl.move_rate_y = if v.move_rate_y > 0 { v.move_rate_y } else { 100 };
+                    vis_sx = v.scroll_x;
+                    vis_sy = v.scroll_y;
+                }
+                pl.visual_scroll_x = -vis_sx as f32;
+                pl.visual_scroll_y = -vis_sy as f32;
+                pl.move_x = Tween::constant(v_root.get_int("X座標", 0) as f32);
+                pl.move_y = Tween::constant(v_root.get_int("Y座標", 0) as f32);
+                pl.zoom_x = Tween::constant(to_zoom_pct(v_root.get_int("X軸拡大率", zoom_default)));
+                pl.zoom_y = Tween::constant(to_zoom_pct(v_root.get_int("Y軸拡大率", zoom_default)));
+                pl.zoom_cx = v_root.get_int("X軸中心座標", screen_w / 2) as f32;
+                pl.zoom_cy = v_root.get_int("Y軸中心座標", screen_h / 2) as f32;
+                pl.filter = v_root.get_int("フィルタ", FILTER_NORMAL);
+                pl.filter_r = v_root.get_int("パラメータ1", 100);
+                pl.filter_g = v_root.get_int("パラメータ2", 100);
+                pl.filter_b = v_root.get_int("パラメータ3", 100);
+                let fp = v_root.get_int("描画パラメータ", 256);
+                pl.fade_param = Tween::constant(((fp as f32 / 256.0) * 100.0).clamp(0.0, 100.0));
+                pl.visible = true;
+            }
+        }
+    }
 
-    // Standing characters
+    // Standing characters (per plane)
     let mut stands = BTreeMap::new();
-    if let Some(st_plane) = state.child("立ちキャラ").and_then(|n| n.child("0")) {
-        for (slot_key, sn) in &st_plane.children {
-            let Ok(slot) = slot_key.parse::<i32>() else { continue };
-            let sno = sn.get_int("番号", -1);
-            let fp = sn.get_int("描画パラメータ", 256);
-            if sno < 0 || fp <= 0 {
-                continue;
-            }
-            if let Some(d) = db {
-                if let Some(sdef) = d.stands.get(sno as usize) {
-                    let sp = d.get_stand_pos(slot);
-                    let mut st = StandState::default();
-                    st.stand_no = sno;
-                    st.char_no = sdef.char_no;
-                    st.spm_file = sdef.spm_file.clone();
-                    st.anim_no = sdef.anim_no;
-                    st.pat_no = sdef.pat_no;
-                    st.base_x = sp.x as f32;
-                    st.base_y = (sp.y + d.stand_add_y) as f32;
-                    st.move_x = Tween::constant(sn.get_int("X座標", 0) as f32);
-                    st.move_y = Tween::constant(sn.get_int("Y座標", 0) as f32);
-                    st.zoom_x = Tween::constant(to_zoom_pct(sn.get_int("X軸拡大率", zoom_default)));
-                    st.zoom_y = Tween::constant(to_zoom_pct(sn.get_int("Y軸拡大率", zoom_default)));
-                    st.fade_param = Tween::constant(((fp as f32 / 256.0) * 100.0).clamp(0.0, 100.0));
-                    st.filter = sn.get_int("フィルタ", FILTER_NORMAL);
-                    st.filter_r = sn.get_int("パラメータ1", 100);
-                    st.filter_g = sn.get_int("パラメータ2", 100);
-                    st.filter_b = sn.get_int("パラメータ3", 100);
-                    stands.insert(slot, st);
+    if let Some(st_all) = state.child("立ちキャラ") {
+        for (pkey, st_plane) in &st_all.children {
+            let Ok(pid) = pkey.parse::<i32>() else { continue };
+            for (slot_key, sn) in &st_plane.children {
+                let Ok(slot) = slot_key.parse::<i32>() else { continue };
+                let sno = sn.get_int("番号", -1);
+                let fp = sn.get_int("描画パラメータ", 256);
+                if sno < 0 || fp <= 0 {
+                    continue;
+                }
+                if let Some(d) = db {
+                    if let Some(sdef) = d.stands.get(sno as usize) {
+                        let sp = d.get_stand_pos(slot);
+                        let mut st = StandState::default();
+                        st.slot = slot;
+                        st.plane_id = pid;
+                        st.stand_no = sno;
+                        st.char_no = sdef.char_no;
+                        st.spm_file = sdef.spm_file.clone();
+                        st.anim_no = sdef.anim_no;
+                        st.pat_no = sdef.pat_no;
+                        st.base_x = sp.x as f32;
+                        st.base_y = (sp.y + d.stand_add_y) as f32;
+                        st.move_x = Tween::constant(sn.get_int("X座標", 0) as f32);
+                        st.move_y = Tween::constant(sn.get_int("Y座標", 0) as f32);
+                        st.zoom_x = Tween::constant(to_zoom_pct(sn.get_int("X軸拡大率", zoom_default)));
+                        st.zoom_y = Tween::constant(to_zoom_pct(sn.get_int("Y軸拡大率", zoom_default)));
+                        st.fade_param = Tween::constant(((fp as f32 / 256.0) * 100.0).clamp(0.0, 100.0));
+                        st.filter = sn.get_int("フィルタ", FILTER_NORMAL);
+                        st.filter_r = sn.get_int("パラメータ1", 100);
+                        st.filter_g = sn.get_int("パラメータ2", 100);
+                        st.filter_b = sn.get_int("パラメータ3", 100);
+                        stands.insert(pk(pid, slot), st);
+                    }
                 }
             }
         }
     }
 
-    // Scene objects
+    // Scene objects (per plane)
     let mut objects = BTreeMap::new();
-    if let Some(obj_plane) = state.child("オブジェクト").and_then(|n| n.child("0")) {
-        for (oid_key, on) in &obj_plane.children {
-            let Ok(oid) = oid_key.parse::<i32>() else { continue };
-            let fname = on.get_str("ファイル名");
-            if fname.is_empty() {
-                continue;
+    if let Some(obj_all) = state.child("オブジェクト") {
+        for (pkey, obj_plane) in &obj_all.children {
+            let Ok(pid) = pkey.parse::<i32>() else { continue };
+            for (oid_key, on) in &obj_plane.children {
+                let Ok(oid) = oid_key.parse::<i32>() else { continue };
+                let fname = on.get_str("ファイル名");
+                if fname.is_empty() {
+                    continue;
+                }
+                let x = on.get_int("X座標", 0) as f32;
+                let y = on.get_int("Y座標", 0) as f32;
+                let attr = on.get_int("属性", 0);
+                let low = fname.to_ascii_lowercase();
+                let kind = if low.ends_with(".spm") {
+                    ObjectKind::Anime {
+                        spm: fname,
+                        anim_no: on.get_int("アニメ番号", 0),
+                        pat_override: on.get_int("パターン番号", -1),
+                        elapsed_ms: 0.0,
+                        looping: true,
+                        paused: false,
+                    }
+                } else if low.ends_with(".wmv")
+                    || low.ends_with(".mpg")
+                    || low.ends_with(".mp4")
+                    || low.ends_with(".avi")
+                {
+                    ObjectKind::Movie {
+                        file: fname,
+                        volume: (on.get_int("音量", 255) * 100 / 255).clamp(0, 100),
+                        looping: true,
+                        paused: false,
+                    }
+                } else {
+                    ObjectKind::Image { file: fname }
+                };
+                let mut obj = SceneObject::new(oid, pid, kind, x, y, attr);
+                obj.zoom_x = Tween::constant(to_zoom_pct(on.get_int("X軸拡大率", zoom_default)));
+                obj.zoom_y = Tween::constant(to_zoom_pct(on.get_int("Y軸拡大率", zoom_default)));
+                let fp = on.get_int("描画パラメータ", 256);
+                obj.fade_type = FADE_ALPHA;
+                obj.fade_param = Tween::constant(((fp as f32 / 256.0) * 100.0).clamp(0.0, 100.0));
+                objects.insert(pk(pid, oid), obj);
             }
-            let x = on.get_int("X座標", 0) as f32;
-            let y = on.get_int("Y座標", 0) as f32;
-            let attr = on.get_int("属性", 0);
-            let low = fname.to_ascii_lowercase();
-            let kind = if low.ends_with(".spm") {
-                ObjectKind::Anime {
-                    spm: fname,
-                    anim_no: on.get_int("アニメ番号", 0),
-                    pat_override: on.get_int("パターン番号", -1),
-                    elapsed_ms: 0.0,
-                    looping: true,
-                    paused: false,
-                }
-            } else if low.ends_with(".wmv")
-                || low.ends_with(".mpg")
-                || low.ends_with(".mp4")
-                || low.ends_with(".avi")
-            {
-                ObjectKind::Movie {
-                    file: fname,
-                    volume: (on.get_int("音量", 255) * 100 / 255).clamp(0, 100),
-                    looping: true,
-                    paused: false,
-                }
-            } else {
-                ObjectKind::Image { file: fname }
-            };
-            let mut obj = SceneObject::new(oid, 0, kind, x, y, attr);
-            obj.zoom_x = Tween::constant(to_zoom_pct(on.get_int("X軸拡大率", zoom_default)));
-            obj.zoom_y = Tween::constant(to_zoom_pct(on.get_int("Y軸拡大率", zoom_default)));
-            let fp = on.get_int("描画パラメータ", 256);
-            obj.fade_type = FADE_ALPHA;
-            obj.fade_param = Tween::constant(((fp as f32 / 256.0) * 100.0).clamp(0.0, 100.0));
-            objects.insert(oid, obj);
         }
     }
 
     let mut effects = ScreenEffects::default();
     effects.fade_level = Tween::constant(100.0);
-    effects.scroll_x = Tween::constant(scroll_x);
-    effects.scroll_y = Tween::constant(scroll_y);
     effects.zoom_x = Tween::constant(to_zoom_pct(state.get_int("X軸拡大率", zoom_default)));
     effects.zoom_y = Tween::constant(to_zoom_pct(state.get_int("Y軸拡大率", zoom_default)));
     effects.zoom_cx = Tween::constant(state.get_int("X軸中心座標", screen_w / 2) as f32);
@@ -1365,43 +1377,43 @@ pub fn write_native_slot(
     }
     state.push_child("フラグ", flag_node);
 
-    // Plane 0 + Visual CG
+    // Planes + Visual CGs
     let mut plane_root = KvNode::default();
     let mut vis_root = KvNode::default();
-    if let Some(p0) = data.scene.planes.get(&0) {
+    for (&pid, pl) in &data.scene.planes {
         let mut pn = KvNode::default();
-        pn.insert_int("表示中か", i32::from(p0.visible));
-        pn.insert_int("X座標", p0.plane_x.value().round() as i32);
-        pn.insert_int("Y座標", p0.plane_y.value().round() as i32);
-        pn.insert_int("スクロールX座標", data.scene.effects.scroll_x.value().round() as i32);
-        pn.insert_int("スクロールY座標", data.scene.effects.scroll_y.value().round() as i32);
-        plane_root.push_child("0", pn);
+        pn.insert_int("表示中か", i32::from(pl.visible));
+        pn.insert_int("X座標", pl.plane_x.value().round() as i32);
+        pn.insert_int("Y座標", pl.plane_y.value().round() as i32);
+        pn.insert_int("スクロールX座標", pl.scroll_x.value().round() as i32);
+        pn.insert_int("スクロールY座標", pl.scroll_y.value().round() as i32);
+        plane_root.push_child(pid.to_string(), pn);
 
         let mut vn = KvNode::default();
-        vn.insert_int("番号", p0.visual_no);
-        vn.insert_int("X座標", p0.move_x.value().round() as i32);
-        vn.insert_int("Y座標", p0.move_y.value().round() as i32);
-        vn.insert_int("X軸拡大率", from_zoom_pct(p0.zoom_x.value()));
-        vn.insert_int("Y軸拡大率", from_zoom_pct(p0.zoom_y.value()));
-        vn.insert_int("X軸中心座標", p0.zoom_cx.round() as i32);
-        vn.insert_int("Y軸中心座標", p0.zoom_cy.round() as i32);
+        vn.insert_int("番号", pl.visual_no);
+        vn.insert_int("X座標", pl.move_x.value().round() as i32);
+        vn.insert_int("Y座標", pl.move_y.value().round() as i32);
+        vn.insert_int("X軸拡大率", from_zoom_pct(pl.zoom_x.value()));
+        vn.insert_int("Y軸拡大率", from_zoom_pct(pl.zoom_y.value()));
+        vn.insert_int("X軸中心座標", pl.zoom_cx.round() as i32);
+        vn.insert_int("Y軸中心座標", pl.zoom_cy.round() as i32);
         vn.insert_int(
             "描画パラメータ",
-            ((p0.fade_param.value() / 100.0) * 256.0).round().clamp(0.0, 256.0) as i32,
+            ((pl.fade_param.value() / 100.0) * 256.0).round().clamp(0.0, 256.0) as i32,
         );
-        vn.insert_int("フィルタ", p0.filter);
-        vn.insert_int("パラメータ1", p0.filter_r);
-        vn.insert_int("パラメータ2", p0.filter_g);
-        vn.insert_int("パラメータ3", p0.filter_b);
-        vis_root.push_child("0", vn);
+        vn.insert_int("フィルタ", pl.filter);
+        vn.insert_int("パラメータ1", pl.filter_r);
+        vn.insert_int("パラメータ2", pl.filter_g);
+        vn.insert_int("パラメータ3", pl.filter_b);
+        vis_root.push_child(pid.to_string(), vn);
     }
     state.push_child("プレーン", plane_root);
     state.push_child("ビジュアルCG", vis_root);
 
-    // Standing characters
+    // Standing characters (grouped per plane)
     let mut stand_root = KvNode::default();
-    let mut stand_p0 = KvNode::default();
-    for (&slot, st) in &data.scene.stands {
+    let mut stand_planes: BTreeMap<i32, KvNode> = BTreeMap::new();
+    for st in data.scene.stands.values() {
         let mut sn = KvNode::default();
         sn.insert_int("番号", st.stand_no);
         sn.insert_int("X座標", st.move_x.value().round() as i32);
@@ -1416,15 +1428,21 @@ pub fn write_native_slot(
         sn.insert_int("パラメータ1", st.filter_r);
         sn.insert_int("パラメータ2", st.filter_g);
         sn.insert_int("パラメータ3", st.filter_b);
-        stand_p0.push_child(slot.to_string(), sn);
+        stand_planes
+            .entry(st.plane_id)
+            .or_default()
+            .push_child(st.slot.to_string(), sn);
     }
-    stand_root.push_child("0", stand_p0);
+    stand_planes.entry(0).or_default();
+    for (pid, node) in stand_planes {
+        stand_root.push_child(pid.to_string(), node);
+    }
     state.push_child("立ちキャラ", stand_root);
 
-    // Scene objects
+    // Scene objects (grouped per plane)
     let mut obj_root = KvNode::default();
-    let mut obj_p0 = KvNode::default();
-    for (&oid, obj) in &data.scene.objects {
+    let mut obj_planes: BTreeMap<i32, KvNode> = BTreeMap::new();
+    for obj in data.scene.objects.values() {
         let mut on = KvNode::default();
         match &obj.kind {
             ObjectKind::Image { file } => {
@@ -1458,9 +1476,15 @@ pub fn write_native_slot(
             "描画パラメータ",
             ((obj.fade_param.value() / 100.0) * 256.0).round().clamp(0.0, 256.0) as i32,
         );
-        obj_p0.push_child(oid.to_string(), on);
+        obj_planes
+            .entry(obj.plane_id)
+            .or_default()
+            .push_child(obj.id.to_string(), on);
     }
-    obj_root.push_child("0", obj_p0);
+    obj_planes.entry(0).or_default();
+    for (pid, node) in obj_planes {
+        obj_root.push_child(pid.to_string(), node);
+    }
     state.push_child("オブジェクト", obj_root);
 
     // Assemble standard 4-chunk Windows PC Save*.dat + optional NXEG footer
@@ -1529,11 +1553,11 @@ mod tests {
         p0.visible = true;
         p0.zoom_x = Tween::constant(70.0);
         p0.zoom_y = Tween::constant(70.0);
+        p0.scroll_x = Tween::constant(120.0);
+        p0.scroll_y = Tween::constant(-40.0);
         let mut planes = BTreeMap::new();
         planes.insert(0, p0);
-        let mut effects = ScreenEffects::default();
-        effects.scroll_x = Tween::constant(120.0);
-        effects.scroll_y = Tween::constant(-40.0);
+        let effects = ScreenEffects::default();
 
         let slot_data = SaveSlotData {
             slot: 0,
@@ -1596,8 +1620,8 @@ mod tests {
         assert_eq!(parsed.script_line, 81);
         assert_eq!(parsed.flags.get(&10), Some(&42));
         assert_eq!(parsed.scene.planes.get(&0).unwrap().visual_no, 1386);
-        assert!((parsed.scene.effects.scroll_x.value() - 120.0).abs() < 0.5);
-        assert!((parsed.scene.effects.scroll_y.value() + 40.0).abs() < 0.5);
+        assert!((parsed.scene.planes.get(&0).unwrap().scroll_x.value() - 120.0).abs() < 0.5);
+        assert!((parsed.scene.planes.get(&0).unwrap().scroll_y.value() + 40.0).abs() < 0.5);
 
         // Verify thumbnail readback + comment/protect/swap preserve thumbnail & zero json/png clutter
         let (tr, tw, th) = mgr.load_slot_thumbnail_rgba(0).unwrap();

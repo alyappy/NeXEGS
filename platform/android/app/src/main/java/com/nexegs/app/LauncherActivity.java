@@ -575,10 +575,8 @@ public class LauncherActivity extends Activity {
 
             String modeTxt = g.optBoolean("cursorMode", false) ? "Cursor" : "Touch";
             String rendTxt = formatRendererLabel(g.optString("renderer", "auto"));
-            String spack = g.optString("scriptPack", "");
             String meta = g.optInt("width", 1280) + "x" + g.optInt("height", 720)
                     + "  ·  " + g.optString("encoding", "auto").toUpperCase(Locale.US)
-                    + (spack.isEmpty() ? "" : "  ·  " + spack)
                     + "  ·  " + rendTxt
                     + "  ·  " + modeTxt;
             TextView sub = new TextView(this);
@@ -626,16 +624,31 @@ public class LauncherActivity extends Activity {
         if (dir == null || !dir.isDirectory()) return false;
         File[] files = dir.listFiles();
         if (files == null) return false;
+        boolean hasPac = false;
+        boolean hasExe = false;
         for (File f : files) {
+            String low = f.getName().toLowerCase(Locale.US);
             if (f.isFile()) {
-                String low = f.getName().toLowerCase();
                 if (low.equals("config.pac") || low.equals("system.pac")
                         || low.equals("system.dat") || low.equals("system.datu8")) {
                     return true;
                 }
+                if (low.endsWith(".pac")) hasPac = true;
+                if (low.endsWith(".exe")) hasExe = true;
+            } else if (f.isDirectory() && low.equals("config")) {
+                File[] cfgFiles = f.listFiles();
+                if (cfgFiles != null) {
+                    for (File cf : cfgFiles) {
+                        String clow = cf.getName().toLowerCase(Locale.US);
+                        if (cf.isFile() && (clow.equals("system.dat") || clow.equals("system.datu8")
+                                || clow.equals("packlist.dat") || clow.equals("packlist.datu8"))) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
-        return false;
+        return hasPac && hasExe;
     }
 
     private void updateAddLaunchButtonStyle() {
@@ -777,7 +790,8 @@ public class LauncherActivity extends Activity {
                     existing.put("title", info.optString("title", existing.optString("title", folder.getName())));
                     existing.put("width", info.optInt("width", existing.optInt("width", 1280)));
                     existing.put("height", info.optInt("height", existing.optInt("height", 720)));
-                    existing.put("scriptPacks", info.optJSONArray("scriptPacks"));
+                    existing.remove("scriptPack");
+                    existing.remove("scriptPacks");
                     if (!existing.has("renderer")) {
                         existing.put("renderer", "auto");
                     }
@@ -791,8 +805,6 @@ public class LauncherActivity extends Activity {
             entry.put("height", info.optInt("height", 720));
             entry.put("encoding", "auto");
             entry.put("renderer", "auto");
-            entry.put("scriptPack", "");
-            entry.put("scriptPacks", info.optJSONArray("scriptPacks"));
             entry.put("cursorMode", false);
             entry.put("cursorSpeed", 1.35);
             return entry;
@@ -870,27 +882,6 @@ public class LauncherActivity extends Activity {
         if (rendIdx >= 0) rendSpin.setSelection(rendIdx);
         lay.addView(rendSpin);
 
-        List<String> packOpts = new ArrayList<>();
-        packOpts.add("Default (PackList order)");
-        JSONArray spArr = entry.optJSONArray("scriptPacks");
-        if (spArr != null) {
-            for (int i = 0; i < spArr.length(); i++) {
-                packOpts.add(spArr.optString(i));
-            }
-        }
-        TextView spLbl = new TextView(this);
-        spLbl.setText("Script Pack (Patch / Language)");
-        spLbl.setTextColor(COL_TEXT_SECONDARY);
-        spLbl.setTextSize(12);
-        spLbl.setPadding(0, dp(10), 0, 0);
-        lay.addView(spLbl);
-        Spinner spSpin = new Spinner(this);
-        spSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, packOpts));
-        String curPack = entry.optString("scriptPack", "");
-        int spIdx = packOpts.indexOf(curPack);
-        if (spIdx > 0) spSpin.setSelection(spIdx);
-        lay.addView(spSpin);
-
         Switch cursorSwitch = new Switch(this);
         cursorSwitch.setText("Virtual Cursor Trackpad Mode (Off = Touch)");
         cursorSwitch.setTextColor(COL_TEXT_PRIMARY);
@@ -927,8 +918,8 @@ public class LauncherActivity extends Activity {
                     try {
                         entry.put("encoding", ENCODING_IDS[encSpin.getSelectedItemPosition()]);
                         entry.put("renderer", RENDERER_IDS[rendSpin.getSelectedItemPosition()]);
-                        int selSp = spSpin.getSelectedItemPosition();
-                        entry.put("scriptPack", selSp > 0 ? packOpts.get(selSp) : "");
+                        entry.remove("scriptPack");
+                        entry.remove("scriptPacks");
                         entry.put("cursorMode", cursorSwitch.isChecked());
                         entry.put("cursorSpeed", 0.60 + spdBar.getProgress() / 100.0);
                         upsertGameEntry(entry);
@@ -940,8 +931,8 @@ public class LauncherActivity extends Activity {
                     try {
                         entry.put("encoding", ENCODING_IDS[encSpin.getSelectedItemPosition()]);
                         entry.put("renderer", RENDERER_IDS[rendSpin.getSelectedItemPosition()]);
-                        int selSp = spSpin.getSelectedItemPosition();
-                        entry.put("scriptPack", selSp > 0 ? packOpts.get(selSp) : "");
+                        entry.remove("scriptPack");
+                        entry.remove("scriptPacks");
                         entry.put("cursorMode", cursorSwitch.isChecked());
                         entry.put("cursorSpeed", 0.60 + spdBar.getProgress() / 100.0);
                         upsertGameEntry(entry);
@@ -959,7 +950,6 @@ public class LauncherActivity extends Activity {
         i.putExtra("title", entry.optString("title", "NeXAS"));
         i.putExtra("encoding", entry.optString("encoding", "auto"));
         i.putExtra("renderer", entry.optString("renderer", "auto"));
-        i.putExtra("scriptPack", entry.optString("scriptPack", ""));
         i.putExtra("cursorMode", entry.optBoolean("cursorMode", false));
         i.putExtra("cursorSpeed", (float) entry.optDouble("cursorSpeed", 1.35));
         startActivity(i);

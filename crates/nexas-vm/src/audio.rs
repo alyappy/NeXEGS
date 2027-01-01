@@ -737,8 +737,12 @@ impl AudioMixer {
         }
     }
 
+    /// protdef.h:5240: IsExistSE/WaitSE(-1) checks ONLY oneshot SEs (`SEPlay`);
+    /// id <= -2 checks ALL SEs (including `SELoopPlay`/`SEFadePlay` channels); id >= 0 checks channel `id`.
     pub fn is_se_playing(&self, id: i32) -> bool {
-        if id < 0 {
+        if id == -1 {
+            self.oneshot_se.iter().any(|c| !c.finished)
+        } else if id <= -2 {
             self.se_channels.values().any(|c| !c.finished)
                 || self.oneshot_se.iter().any(|c| !c.finished)
         } else {
@@ -929,13 +933,20 @@ mod tests {
         let mut mixer = AudioMixer::default();
         mixer.play_se_oneshot(dummy_audio(48_000), 100, 0, 100);
         mixer.play_se_channel(5, dummy_audio(48_000), true, 0, 100, 0, 100, 0, 100);
+        // is_se_playing(-1) checks oneshots only; is_se_playing(-2) checks channels + oneshots
+        assert!(mixer.is_se_playing(-1));
+        assert!(mixer.is_se_playing(-2));
+        assert!(mixer.is_se_playing(5));
         // SEStop(-1) stops oneshots only, preserving looping channel 5
         mixer.stop_se(-1);
         assert!(mixer.is_se_playing(5));
+        assert!(!mixer.is_se_playing(-1), "WaitSE(-1) must NOT block on looping SE channels");
+        assert!(mixer.is_se_playing(-2), "WaitSE(-2) must still report looping SE channel");
         assert!(mixer.oneshot_se.is_empty());
         // SEStop(-2) stops ALL SEs including channel 5
         mixer.stop_se(-2);
         assert!(!mixer.is_se_playing(5));
+        assert!(!mixer.is_se_playing(-2));
     }
 
     #[test]

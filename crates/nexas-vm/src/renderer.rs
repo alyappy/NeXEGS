@@ -8,11 +8,11 @@ use wgpu::util::DeviceExt;
 
 use crate::font::{FontSystem, ATLAS_SIZE};
 use crate::scene::{
-    ObjectGroup, ObjectKind, PlaneState, RasterAnim, SceneObject, StandState, TransitionKind,
-    FADE_ADD, FADE_ALPHA, FADE_ALPHAADD, FADE_FADE, FADE_FLASH, FADE_MUL, FILTER_FLIP,
-    FILTER_MIRROR, FILTER_MONO, FILTER_NEGATIVE, FILTER_SEPIA, FILTER_SEPIAALPHA, OBJATTR_MASK,
-    OBJATTR_NOFADE, OBJATTR_NOLINKPLANE, OBJATTR_NOSCROLL, OBJATTR_NOSHAKE, OBJATTR_TOP,
-    OBJATTR_WINDOW,
+    video_key, ObjectGroup, ObjectKind, PlaneState, RasterAnim, SceneObject, StandState,
+    TransitionKind, FADE_ADD, FADE_ALPHA, FADE_ALPHAADD, FADE_FADE, FADE_FLASH, FADE_MUL,
+    FILTER_FLIP, FILTER_MIRROR, FILTER_MONO, FILTER_NEGATIVE, FILTER_SEPIA, FILTER_SEPIAALPHA,
+    OBJATTR_MASK, OBJATTR_NOFADE, OBJATTR_NOLINKPLANE, OBJATTR_NOSCROLL, OBJATTR_NOSHAKE,
+    OBJATTR_TOP, OBJATTR_WINDOW,
 };
 use crate::video::FULLSCREEN_MOVIE_ID;
 use crate::vm::{AssetMetrics, NexasVm};
@@ -1146,6 +1146,15 @@ impl WgpuRenderer {
             wgpu::Backend::BrowserWebGpu => "WebGPU",
             wgpu::Backend::Empty => "Unknown",
         }
+    }
+
+    pub fn replace_vfs(&mut self, vfs: Arc<NexasVfs>) {
+        self.vfs = vfs;
+        self.textures_by_name.clear();
+        self.textures_by_id.clear();
+        self.missing_textures.clear();
+        self.total_tex_bytes = 0;
+        self.spms.clear();
     }
 
     pub fn attach_surface(&mut self, surface: wgpu::Surface<'static>, width: u32, height: u32) {
@@ -3487,6 +3496,219 @@ impl WgpuRenderer {
         }
     }
 
+    fn draw_plane_linked_content(
+        &mut self,
+        vm: &NexasVm,
+        font: &mut FontSystem,
+        plane_id: i32,
+        plane: &PlaneState,
+        has_any_mask: bool,
+    ) {
+        let scroll_x = plane.scroll_x.value();
+        let scroll_y = plane.scroll_y.value();
+        let pl_x = plane.plane_x.value();
+        let pl_y = plane.plane_y.value();
+
+        self.draw_plane_visual(plane_id, plane, scroll_x, scroll_y, has_any_mask);
+
+        let bg_objs: Vec<&SceneObject> = vm
+            .objects
+            .values()
+            .filter(|o| {
+                !o.hidden
+                    && o.plane_id == plane_id
+                    && (o.attr
+                        & (OBJATTR_TOP
+                            | OBJATTR_WINDOW
+                            | OBJATTR_NOFADE
+                            | OBJATTR_MASK
+                            | OBJATTR_NOLINKPLANE))
+                        == 0
+            })
+            .collect();
+        for obj in bg_objs {
+            self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, pl_x, pl_y, false);
+        }
+        for grp in vm.object_groups.values() {
+            if grp.plane_id == plane_id
+                && (grp.attr
+                    & (OBJATTR_TOP | OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_NOLINKPLANE))
+                    == 0
+            {
+                self.draw_object_group_ex(grp, scroll_x, scroll_y, pl_x, pl_y);
+            }
+        }
+        let stands: Vec<&StandState> = vm
+            .stands
+            .values()
+            .filter(|s| s.plane_id == plane_id)
+            .collect();
+        for st in stands {
+            self.draw_stand(vm, st, scroll_x, scroll_y, pl_x, pl_y);
+        }
+        let top_objs: Vec<&SceneObject> = vm
+            .objects
+            .values()
+            .filter(|o| {
+                !o.hidden
+                    && o.plane_id == plane_id
+                    && (o.attr & OBJATTR_TOP) != 0
+                    && (o.attr
+                        & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_MASK | OBJATTR_NOLINKPLANE))
+                        == 0
+            })
+            .collect();
+        for obj in top_objs {
+            self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, pl_x, pl_y, false);
+        }
+        for grp in vm.object_groups.values() {
+            if grp.plane_id == plane_id
+                && (grp.attr & OBJATTR_TOP) != 0
+                && (grp.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_NOLINKPLANE)) == 0
+            {
+                self.draw_object_group_ex(grp, scroll_x, scroll_y, pl_x, pl_y);
+            }
+        }
+    }
+
+    fn draw_unlinked_objects_for_planes<F>(
+        &mut self,
+        vm: &NexasVm,
+        font: &mut FontSystem,
+        plane_pred: F,
+    ) where
+        F: Fn(i32) -> bool,
+    {
+        for want_top in [false, true] {
+            let objs: Vec<&SceneObject> = vm
+                .objects
+                .values()
+                .filter(|o| {
+                    !o.hidden
+                        && plane_pred(o.plane_id)
+                        && vm.planes.get(&o.plane_id).is_some_and(|p| p.visible)
+                        && (o.attr & OBJATTR_NOLINKPLANE) != 0
+                        && ((o.attr & OBJATTR_TOP) != 0) == want_top
+                        && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_MASK)) == 0
+                })
+                .collect();
+            for obj in objs {
+                let (sx, sy) = vm
+                    .planes
+                    .get(&obj.plane_id)
+                    .map(|p| (p.scroll_x.value(), p.scroll_y.value()))
+                    .unwrap_or((0.0, 0.0));
+                self.draw_scene_object_ex(vm, obj, font, sx, sy, 0.0, 0.0, false);
+            }
+            for grp in vm.object_groups.values() {
+                if plane_pred(grp.plane_id)
+                    && vm.planes.get(&grp.plane_id).is_some_and(|p| p.visible)
+                    && (grp.attr & OBJATTR_NOLINKPLANE) != 0
+                    && ((grp.attr & OBJATTR_TOP) != 0) == want_top
+                    && (grp.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
+                {
+                    let (sx, sy) = vm
+                        .planes
+                        .get(&grp.plane_id)
+                        .map(|p| (p.scroll_x.value(), p.scroll_y.value()))
+                        .unwrap_or((0.0, 0.0));
+                    self.draw_object_group_ex(grp, sx, sy, 0.0, 0.0);
+                }
+            }
+        }
+    }
+
+    fn render_single_plane_masked(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        vm: &NexasVm,
+        font: &mut FontSystem,
+        bg_color: wgpu::Color,
+        first_scene_pass: &mut bool,
+        plane_id: i32,
+        plane: &PlaneState,
+    ) {
+        let scroll_x = plane.scroll_x.value();
+        let scroll_y = plane.scroll_y.value();
+        let pl_x = plane.plane_x.value();
+        let pl_y = plane.plane_y.value();
+
+        let plane_is_masked = vm.objects.values().any(|o| {
+            !o.hidden
+                && o.plane_id == plane_id
+                && (o.attr & OBJATTR_MASK) != 0
+                && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
+        });
+
+        if !plane_is_masked {
+            self.batch.clear();
+            self.draw_plane_linked_content(vm, font, plane_id, plane, true);
+            self.sync_font_atlas(font);
+            let clear = if *first_scene_pass { Some(bg_color) } else { None };
+            *first_scene_pass = false;
+            self.flush_batch_transient(encoder, &self.scene_view as *const _, clear);
+        } else {
+            if *first_scene_pass {
+                self.batch.clear();
+                self.flush_batch_transient(encoder, &self.scene_view as *const _, Some(bg_color));
+                *first_scene_pass = false;
+            }
+
+            // 1. Render plane's OBJATTR_MASK objects in ID order into plane_mask_view.
+            self.batch.clear();
+            let mask_objs: Vec<&SceneObject> = vm
+                .objects
+                .values()
+                .filter(|o| {
+                    !o.hidden
+                        && o.plane_id == plane_id
+                        && (o.attr & OBJATTR_MASK) != 0
+                        && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
+                })
+                .collect();
+            for obj in mask_objs {
+                self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, pl_x, pl_y, true);
+            }
+            self.sync_font_atlas(font);
+            self.flush_batch_transient(
+                encoder,
+                &self.plane_mask_view as *const _,
+                Some(wgpu::Color::TRANSPARENT),
+            );
+
+            // 2. Render plane's masked linked content into plane_content_view.
+            self.batch.clear();
+            self.draw_plane_linked_content(vm, font, plane_id, plane, true);
+            self.sync_font_atlas(font);
+            self.flush_batch_transient(
+                encoder,
+                &self.plane_content_view as *const _,
+                Some(wgpu::Color::TRANSPARENT),
+            );
+
+            // 3. Composite plane_content * plane_mask onto scene_view.
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("plane-mask-composite"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.scene_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_pipeline(&self.mask_pipe);
+                rp.set_bind_group(0, &self.mask_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+    }
+
     fn render_masked_world_passes(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -3494,221 +3716,54 @@ impl WgpuRenderer {
         font: &mut FontSystem,
         bg_color: wgpu::Color,
     ) {
-        let scroll_x = vm.effects.scroll_x.value();
-        let scroll_y = vm.effects.scroll_y.value();
         let mut first_scene_pass = true;
 
+        // Group A: Regular scene planes (< 100) in ascending plane_id order.
         for (&plane_id, plane) in vm.planes.iter() {
-            if !plane.visible {
+            if !plane.visible || plane_id >= 100 {
                 continue;
             }
-            let plane_is_masked = vm.objects.values().any(|o| {
-                !o.hidden
-                    && o.plane_id == plane_id
-                    && (o.attr & OBJATTR_MASK) != 0
-                    && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
-            });
+            self.render_single_plane_masked(
+                encoder,
+                vm,
+                font,
+                bg_color,
+                &mut first_scene_pass,
+                plane_id,
+                plane,
+            );
+        }
 
-            if !plane_is_masked {
-                self.batch.clear();
-                self.draw_plane_visual(plane_id, plane, scroll_x, scroll_y, true);
-                let bg_objs: Vec<&SceneObject> = vm
-                    .objects
-                    .values()
-                    .filter(|o| {
-                        !o.hidden
-                            && o.plane_id == plane_id
-                            && (o.attr & (OBJATTR_TOP | OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_MASK)) == 0
-                    })
-                    .collect();
-                for obj in bg_objs {
-                    self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, false);
-                }
-                for grp in vm.object_groups.values() {
-                    if grp.plane_id == plane_id
-                        && (grp.attr & (OBJATTR_TOP | OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
-                    {
-                        self.draw_object_group(grp, scroll_x, scroll_y);
-                    }
-                }
-                let stands: Vec<&StandState> = vm
-                    .stands
-                    .values()
-                    .filter(|s| s.plane_id == plane_id)
-                    .collect();
-                for st in stands {
-                    self.draw_stand(vm, st, scroll_x, scroll_y);
-                }
-                let top_objs: Vec<&SceneObject> = vm
-                    .objects
-                    .values()
-                    .filter(|o| {
-                        !o.hidden
-                            && o.plane_id == plane_id
-                            && (o.attr & OBJATTR_TOP) != 0
-                            && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_MASK)) == 0
-                    })
-                    .collect();
-                for obj in top_objs {
-                    self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, false);
-                }
-                for grp in vm.object_groups.values() {
-                    if grp.plane_id == plane_id
-                        && (grp.attr & OBJATTR_TOP) != 0
-                        && (grp.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
-                    {
-                        self.draw_object_group(grp, scroll_x, scroll_y);
-                    }
-                }
+        // Group B: Unlinked (OBJATTR_NOLINKPLANE) objects/groups from regular planes (< 100)
+        // drawn ABOVE all regular planes (e.g. PlanePattern comic panel divider borders on Plane 0).
+        self.batch.clear();
+        self.draw_unlinked_objects_for_planes(vm, font, |pid| pid < 100);
+        if !self.batch.vertices.is_empty() {
+            self.sync_font_atlas(font);
+            let clear = if first_scene_pass { Some(bg_color) } else { None };
+            first_scene_pass = false;
+            self.flush_batch_transient(encoder, &self.scene_view as *const _, clear);
+        }
+
+        // Group C: Overlay capture / transition planes (>= 100, e.g. Plane 100 ScreenCapture).
+        for (&plane_id, plane) in vm.planes.iter() {
+            if !plane.visible || plane_id < 100 {
+                continue;
+            }
+            self.render_single_plane_masked(
+                encoder,
+                vm,
+                font,
+                bg_color,
+                &mut first_scene_pass,
+                plane_id,
+                plane,
+            );
+            self.batch.clear();
+            self.draw_unlinked_objects_for_planes(vm, font, |pid| pid == plane_id);
+            if !self.batch.vertices.is_empty() {
                 self.sync_font_atlas(font);
-                let clear = if first_scene_pass { Some(bg_color) } else { None };
-                first_scene_pass = false;
-                self.flush_batch_transient(encoder, &self.scene_view as *const _, clear);
-            } else {
-                if first_scene_pass {
-                    self.batch.clear();
-                    self.flush_batch_transient(encoder, &self.scene_view as *const _, Some(bg_color));
-                    first_scene_pass = false;
-                }
-
-                // 1. Render plane's OBJATTR_MASK objects in ID order into plane_mask_view.
-                self.batch.clear();
-                let mask_objs: Vec<&SceneObject> = vm
-                    .objects
-                    .values()
-                    .filter(|o| {
-                        !o.hidden
-                            && o.plane_id == plane_id
-                            && (o.attr & OBJATTR_MASK) != 0
-                            && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
-                    })
-                    .collect();
-                for obj in mask_objs {
-                    self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, true);
-                }
-                self.sync_font_atlas(font);
-                self.flush_batch_transient(
-                    encoder,
-                    &self.plane_mask_view as *const _,
-                    Some(wgpu::Color::TRANSPARENT),
-                );
-
-                // 2. Render plane's masked content (visual, linked objects, stands) into plane_content_view.
-                self.batch.clear();
-                self.draw_plane_visual(plane_id, plane, scroll_x, scroll_y, true);
-                let bg_objs: Vec<&SceneObject> = vm
-                    .objects
-                    .values()
-                    .filter(|o| {
-                        !o.hidden
-                            && o.plane_id == plane_id
-                            && (o.attr
-                                & (OBJATTR_TOP
-                                    | OBJATTR_WINDOW
-                                    | OBJATTR_NOFADE
-                                    | OBJATTR_MASK
-                                    | OBJATTR_NOLINKPLANE))
-                                == 0
-                    })
-                    .collect();
-                for obj in bg_objs {
-                    self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, false);
-                }
-                for grp in vm.object_groups.values() {
-                    if grp.plane_id == plane_id
-                        && (grp.attr
-                            & (OBJATTR_TOP | OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_NOLINKPLANE))
-                            == 0
-                    {
-                        self.draw_object_group(grp, scroll_x, scroll_y);
-                    }
-                }
-                let stands: Vec<&StandState> = vm
-                    .stands
-                    .values()
-                    .filter(|s| s.plane_id == plane_id)
-                    .collect();
-                for st in stands {
-                    self.draw_stand(vm, st, scroll_x, scroll_y);
-                }
-                let top_objs: Vec<&SceneObject> = vm
-                    .objects
-                    .values()
-                    .filter(|o| {
-                        !o.hidden
-                            && o.plane_id == plane_id
-                            && (o.attr & OBJATTR_TOP) != 0
-                            && (o.attr
-                                & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_MASK | OBJATTR_NOLINKPLANE))
-                                == 0
-                    })
-                    .collect();
-                for obj in top_objs {
-                    self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, false);
-                }
-                for grp in vm.object_groups.values() {
-                    if grp.plane_id == plane_id
-                        && (grp.attr & OBJATTR_TOP) != 0
-                        && (grp.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_NOLINKPLANE)) == 0
-                    {
-                        self.draw_object_group(grp, scroll_x, scroll_y);
-                    }
-                }
-                self.sync_font_atlas(font);
-                self.flush_batch_transient(
-                    encoder,
-                    &self.plane_content_view as *const _,
-                    Some(wgpu::Color::TRANSPARENT),
-                );
-
-                // 3. Composite plane_content * plane_mask onto scene_view.
-                {
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("plane-mask-composite"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.scene_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    rp.set_pipeline(&self.mask_pipe);
-                    rp.set_bind_group(0, &self.mask_bg, &[]);
-                    rp.draw(0..3, 0..1);
-                }
-
-                // 4. Render OBJATTR_NOLINKPLANE objects/groups on this plane directly onto scene_view (unmasked).
-                self.batch.clear();
-                let unlinked_objs: Vec<&SceneObject> = vm
-                    .objects
-                    .values()
-                    .filter(|o| {
-                        !o.hidden
-                            && o.plane_id == plane_id
-                            && (o.attr & OBJATTR_NOLINKPLANE) != 0
-                            && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE | OBJATTR_MASK)) == 0
-                    })
-                    .collect();
-                for obj in unlinked_objs {
-                    self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, false);
-                }
-                for grp in vm.object_groups.values() {
-                    if grp.plane_id == plane_id
-                        && (grp.attr & OBJATTR_NOLINKPLANE) != 0
-                        && (grp.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
-                    {
-                        self.draw_object_group(grp, scroll_x, scroll_y);
-                    }
-                }
-                if !self.batch.vertices.is_empty() {
-                    self.sync_font_atlas(font);
-                    self.flush_batch_transient(encoder, &self.scene_view as *const _, None);
-                }
+                self.flush_batch_transient(encoder, &self.scene_view as *const _, None);
             }
         }
 
@@ -3719,61 +3774,41 @@ impl WgpuRenderer {
     }
 
     fn build_world_batch(&mut self, vm: &NexasVm, font: &mut FontSystem) {
-        let scroll_x = vm.effects.scroll_x.value();
-        let scroll_y = vm.effects.scroll_y.value();
-
-        // 1. Planes and visual CGs (including SetVisual(-1) captured planes)
+        // Group A: Regular scene planes (< 100) in ascending plane_id order.
         for (&plane_id, plane) in vm.planes.iter() {
-            if !plane.visible {
+            if !plane.visible || plane_id >= 100 {
                 continue;
             }
-            self.draw_plane_visual(plane_id, plane, scroll_x, scroll_y, false);
+            self.draw_plane_linked_content(vm, font, plane_id, plane, false);
         }
 
-        // 2. Background Objects & Background Particle Groups (neither TOP nor WINDOW nor NOFADE)
-        let bg_objs: Vec<&SceneObject> = vm
-            .objects
-            .values()
-            .filter(|o| !o.hidden && (o.attr & (OBJATTR_TOP | OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0)
-            .collect();
-        for obj in bg_objs {
-            self.draw_scene_object(vm, obj, font, scroll_x, scroll_y);
-        }
-        for grp in vm.object_groups.values() {
-            if (grp.attr & (OBJATTR_TOP | OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0 {
-                self.draw_object_group(grp, scroll_x, scroll_y);
+        // Group B: Unlinked (OBJATTR_NOLINKPLANE) objects/groups from regular planes (< 100).
+        self.draw_unlinked_objects_for_planes(vm, font, |pid| pid < 100);
+
+        // Group C: Overlay planes (>= 100) on top of regular planes & borders.
+        for (&plane_id, plane) in vm.planes.iter() {
+            if !plane.visible || plane_id < 100 {
+                continue;
             }
-        }
-
-        // 3. Stands (sorted by slot)
-        let stands: Vec<&StandState> = vm.stands.values().collect();
-        for st in stands {
-            self.draw_stand(vm, st, scroll_x, scroll_y);
-        }
-
-        // 4. TOP Objects & TOP Particle Groups (in front of stands, behind message window)
-        let top_objs: Vec<&SceneObject> = vm
-            .objects
-            .values()
-            .filter(|o| {
-                !o.hidden
-                    && (o.attr & OBJATTR_TOP) != 0
-                    && (o.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0
-            })
-            .collect();
-        for obj in top_objs {
-            self.draw_scene_object(vm, obj, font, scroll_x, scroll_y);
-        }
-        for grp in vm.object_groups.values() {
-            if (grp.attr & OBJATTR_TOP) != 0 && (grp.attr & (OBJATTR_WINDOW | OBJATTR_NOFADE)) == 0 {
-                self.draw_object_group(grp, scroll_x, scroll_y);
-            }
+            self.draw_plane_linked_content(vm, font, plane_id, plane, false);
+            self.draw_unlinked_objects_for_planes(vm, font, |pid| pid == plane_id);
         }
     }
 
     /// Render a `SetObjectGroup` particle emitter (supports both `.spm` animations like `Sakura.spm`
-    /// and plain image files, respecting `OBJATTR_NOSCROLL`, `ClipObjectGroup`, and blend modes).
+    /// and plain image files, respecting `OBJATTR_NOSCROLL`, `OBJATTR_NOLINKPLANE`, `ClipObjectGroup`, and blend modes).
     pub fn draw_object_group(&mut self, grp: &ObjectGroup, scroll_x: f32, scroll_y: f32) {
+        self.draw_object_group_ex(grp, scroll_x, scroll_y, 0.0, 0.0);
+    }
+
+    fn draw_object_group_ex(
+        &mut self,
+        grp: &ObjectGroup,
+        scroll_x: f32,
+        scroll_y: f32,
+        pl_x: f32,
+        pl_y: f32,
+    ) {
         let ga = (grp.fade_param.value() / 100.0).clamp(0.0, 1.0);
         if ga <= 0.002 || grp.particles.is_empty() || grp.file.is_empty() {
             return;
@@ -3785,13 +3820,16 @@ impl WgpuRenderer {
         };
         let force_b = if blend == BlendMode::Alpha { None } else { Some(blend) };
         let no_scroll = (grp.attr & OBJATTR_NOSCROLL) != 0;
+        let no_link = (grp.attr & OBJATTR_NOLINKPLANE) != 0;
         let sx_off = if no_scroll { 0.0 } else { scroll_x };
         let sy_off = if no_scroll { 0.0 } else { scroll_y };
+        let lx_off = if no_link { 0.0 } else { pl_x };
+        let ly_off = if no_link { 0.0 } else { pl_y };
 
         if self.get_spm(&grp.file).is_some() {
             for p in &grp.particles {
-                let px = p.x - sx_off;
-                let py = p.y - sy_off;
+                let px = p.x + lx_off - sx_off;
+                let py = p.y + ly_off - sy_off;
                 if grp.has_clip
                     && (px < grp.clip_rect[0] - 80.0
                         || px > grp.clip_rect[2] + 80.0
@@ -3829,8 +3867,8 @@ impl WgpuRenderer {
             return;
         };
         for p in &grp.particles {
-            let px = p.x - sx_off;
-            let py = p.y - sy_off;
+            let px = p.x + lx_off - sx_off;
+            let py = p.y + ly_off - sy_off;
             if grp.has_clip
                 && (px < grp.clip_rect[0] - 80.0
                     || px > grp.clip_rect[2] + 80.0
@@ -3862,7 +3900,15 @@ impl WgpuRenderer {
         }
     }
 
-    fn draw_stand(&mut self, vm: &NexasVm, st: &StandState, scroll_x: f32, scroll_y: f32) {
+    fn draw_stand(
+        &mut self,
+        vm: &NexasVm,
+        st: &StandState,
+        scroll_x: f32,
+        scroll_y: f32,
+        pl_x: f32,
+        pl_y: f32,
+    ) {
         let mut a = (st.fade_param.value() / 100.0).clamp(0.0, 1.0);
         if st.blink.active {
             a *= (st.blink.value() / 100.0).clamp(0.0, 1.0);
@@ -3872,8 +3918,8 @@ impl WgpuRenderer {
         }
         let (ftint, fparams, mirror, flip) =
             Self::filter_to_shader(st.filter, st.filter_r, st.filter_g, st.filter_b);
-        let x = st.base_x + st.move_x.value() + st.add_x.value() + st.shake.offset_x - scroll_x;
-        let y = st.base_y + st.move_y.value() + st.add_y.value() + st.shake.offset_y - scroll_y;
+        let x = st.base_x + st.move_x.value() + st.add_x.value() + st.shake.offset_x + pl_x - scroll_x;
+        let y = st.base_y + st.move_y.value() + st.add_y.value() + st.shake.offset_y + pl_y - scroll_y;
         let base_zx = if st.zoom_cycle_x.active { st.zoom_cycle_x.value() } else { st.zoom_x.value() };
         let base_zy = if st.zoom_cycle_y.active { st.zoom_cycle_y.value() } else { st.zoom_y.value() };
         let tx_cos = st.turn_x.value().to_radians().cos();
@@ -3918,9 +3964,10 @@ impl WgpuRenderer {
         scroll_x: f32,
         scroll_y: f32,
     ) {
-        self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, false);
+        self.draw_scene_object_ex(vm, obj, font, scroll_x, scroll_y, 0.0, 0.0, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_scene_object_ex(
         &mut self,
         vm: &NexasVm,
@@ -3928,6 +3975,8 @@ impl WgpuRenderer {
         font: &mut FontSystem,
         scroll_x: f32,
         scroll_y: f32,
+        pl_x: f32,
+        pl_y: f32,
         allow_mask: bool,
     ) {
         if !allow_mask && (obj.attr & OBJATTR_MASK) != 0 {
@@ -3963,9 +4012,16 @@ impl WgpuRenderer {
         let my = obj.mirror_y ^ ff;
 
         let no_scroll = (obj.attr & OBJATTR_NOSCROLL) != 0;
+        let no_link = (obj.attr & OBJATTR_NOLINKPLANE) != 0;
         let _no_shake = (obj.attr & OBJATTR_NOSHAKE) != 0;
-        let ox = obj.act_x() + obj.origin_x - if no_scroll { 0.0 } else { scroll_x };
-        let oy = obj.act_y() + obj.origin_y - if no_scroll { 0.0 } else { scroll_y };
+        let ox = obj.act_x()
+            + obj.origin_x
+            + if no_link { 0.0 } else { pl_x }
+            - if no_scroll { 0.0 } else { scroll_x };
+        let oy = obj.act_y()
+            + obj.origin_y
+            + if no_link { 0.0 } else { pl_y }
+            - if no_scroll { 0.0 } else { scroll_y };
         let base_zx = if obj.zoom_cycle_x.active { obj.zoom_cycle_x.value() } else { obj.zoom_x.value() };
         let base_zy = if obj.zoom_cycle_y.active { obj.zoom_cycle_y.value() } else { obj.zoom_y.value() };
         let tx_cos = obj.turn_x.value().to_radians().cos();
@@ -4036,6 +4092,51 @@ impl WgpuRenderer {
                                 tint,
                                 fparams,
                             );
+                        }
+                    } else if (obj.tile_x != 0 || obj.tile_y != 0) && rot.abs() < 0.01 && obj.clip_rect.is_none() {
+                        let sw = (w * zx).max(1.0);
+                        let sh = (h * zy).max(1.0);
+                        let vw = self.virtual_w as f32;
+                        let vh = self.virtual_h as f32;
+                        let base_x = ox + cx * (1.0 - zx);
+                        let base_y = oy + cy * (1.0 - zy);
+                        let start_x = if obj.tile_x != 0 {
+                            let m = base_x.rem_euclid(sw);
+                            if m > 0.0 { m - sw } else { m }
+                        } else {
+                            base_x
+                        };
+                        let start_y = if obj.tile_y != 0 {
+                            let m = base_y.rem_euclid(sh);
+                            if m > 0.0 { m - sh } else { m }
+                        } else {
+                            base_y
+                        };
+                        let mut ty = start_y;
+                        let mut yc = 0;
+                        while yc < 64 && (obj.tile_y == 0 && yc == 0 || ty < vh) {
+                            let mut tx = start_x;
+                            let mut xc = 0;
+                            while xc < 64 && (obj.tile_x == 0 && xc == 0 || tx < vw) {
+                                self.batch.push_rect(
+                                    tex,
+                                    blend,
+                                    tx,
+                                    ty,
+                                    sw,
+                                    sh,
+                                    u0,
+                                    v0,
+                                    u1,
+                                    v1,
+                                    tint,
+                                    fparams,
+                                );
+                                tx += sw;
+                                xc += 1;
+                            }
+                            ty += sh;
+                            yc += 1;
                         }
                     } else {
                         self.batch.push_quad(
@@ -4296,7 +4397,8 @@ impl WgpuRenderer {
                 }
             }
             ObjectKind::Movie { .. } => {
-                if let Some(surf) = self.movie_surfaces.get(&obj.id) {
+                let vk = video_key(obj.plane_id, obj.id);
+                if let Some(surf) = self.movie_surfaces.get(&vk) {
                     let w = surf.width as f32;
                     let h = surf.height as f32;
                     let cx = if obj.has_custom_zoom_center { obj.zoom_cx } else { w * 0.5 };
@@ -4310,7 +4412,7 @@ impl WgpuRenderer {
                     let (u0, u1) = if mx { (1.0, 0.0) } else { (0.0, 1.0) };
                     let (v0, v1) = if my { (1.0, 0.0) } else { (0.0, 1.0) };
                     self.batch.push_quad(
-                        TexHandle::Movie(obj.id),
+                        TexHandle::Movie(vk),
                         blend,
                         xf(0.0, 0.0),
                         xf(w, 0.0),

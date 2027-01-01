@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use crate::dat_table::DatTable;
 use crate::encoding::{decode_bytes, to_lower_ascii, TextEncoding};
 use crate::ui_config::NativeUiConfig;
-use crate::vfs::{GameFolderInfo, NexasVfs};
+use crate::vfs::{
+    GameFolderInfo, NexasVfs, LANGUAGE_CN_CN, LANGUAGE_CN_TW, LANGUAGE_EN,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct VisualDef {
@@ -114,6 +116,33 @@ pub struct SystemVoiceDef {
     pub voice_no: i32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProduceInfoDef {
+    pub title: String,
+    pub char_no: i32,
+    pub mode_type: i32,
+    pub intro_item_idx: i32,
+    pub recovery_item_idx: i32,
+    pub outcome_items: [i32; 6],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProduceItemDef {
+    pub stand_no: i32,
+    pub message: String,
+    pub voice_file: String,
+    pub love_delta: i32,
+    pub follow_delta: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProduceChoiceDef {
+    pub label: String,
+    pub image_id: String,
+    pub item_idx: i32,
+    pub touch_pos_idx: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct GameDatabase {
     pub game_title: String,
@@ -167,6 +196,10 @@ pub struct GameDatabase {
     pub consta_mode_bg_vis: i32,
     pub voice_tabs: Vec<VoiceTabDef>,
     pub system_voices: Vec<SystemVoiceDef>,
+    pub produce_infos: Vec<ProduceInfoDef>,
+    pub produce_items: Vec<ProduceItemDef>,
+    pub produce_select_items: Vec<[ProduceChoiceDef; 3]>,
+    pub produce_touch_items: Vec<[ProduceChoiceDef; 3]>,
     pub lang_strings: HashMap<String, String>,
 
     pub ui: NativeUiConfig,
@@ -226,6 +259,10 @@ impl Default for GameDatabase {
             consta_mode_bg_vis: -1,
             voice_tabs: Vec::new(),
             system_voices: Vec::new(),
+            produce_infos: Vec::new(),
+            produce_items: Vec::new(),
+            produce_select_items: Vec::new(),
+            produce_touch_items: Vec::new(),
             lang_strings: HashMap::new(),
 
             ui: NativeUiConfig::default(),
@@ -436,6 +473,9 @@ impl GameDatabase {
         if let Some(bex_tab) = Self::load_table(vfs, "buttonex") {
             db.ui.parse_button_ex(&bex_tab);
         }
+        if let Some(bl_tab) = Self::load_table(vfs, "buttonlanguage") {
+            db.ui.parse_button_language(&bl_tab);
+        }
         if let Some(cs_tab) = Self::load_table(vfs, "configstring") {
             db.ui.parse_config_strings(&cs_tab);
         }
@@ -500,40 +540,105 @@ impl GameDatabase {
                 db.consta_mode_bg_vis = cbg_tab.get_int(0, 0, -1);
             }
         }
+        if let Some(pi_tab) = Self::load_table(vfs, "produceinfo") {
+            for r in 0..pi_tab.row_count() {
+                let mut outcome_items = [-1i32; 6];
+                for (i, slot) in outcome_items.iter_mut().enumerate() {
+                    if 6 + i < pi_tab.col_count() {
+                        *slot = pi_tab.get_int(r, 6 + i, -1);
+                    }
+                }
+                db.produce_infos.push(ProduceInfoDef {
+                    title: pi_tab.get_string(r, 0, ""),
+                    char_no: pi_tab.get_int(r, 1, 0),
+                    mode_type: pi_tab.get_int(r, 2, 0),
+                    intro_item_idx: pi_tab.get_int(r, 3, -1),
+                    recovery_item_idx: pi_tab.get_int(r, 5, -1),
+                    outcome_items,
+                });
+            }
+        }
+        if let Some(pit_tab) = Self::load_table(vfs, "produceitem") {
+            for r in 0..pit_tab.row_count() {
+                db.produce_items.push(ProduceItemDef {
+                    stand_no: pit_tab.get_int(r, 0, -1),
+                    message: pit_tab.get_string(r, 1, ""),
+                    voice_file: pit_tab.get_string(r, 2, ""),
+                    love_delta: pit_tab.get_int(r, 3, 0),
+                    follow_delta: pit_tab.get_int(r, 4, 0),
+                });
+            }
+        }
+        if let Some(psi_tab) = Self::load_table(vfs, "produceselectitem") {
+            for r in 0..psi_tab.row_count() {
+                let mut arr: [ProduceChoiceDef; 3] = Default::default();
+                for k in 0..3 {
+                    let base = k * 3;
+                    if base + 2 < psi_tab.col_count() {
+                        arr[k] = ProduceChoiceDef {
+                            label: psi_tab.get_string(r, base, ""),
+                            image_id: psi_tab.get_string(r, base + 1, ""),
+                            item_idx: psi_tab.get_int(r, base + 2, -1),
+                            touch_pos_idx: -1,
+                        };
+                    }
+                }
+                db.produce_select_items.push(arr);
+            }
+        }
+        if let Some(pti_tab) = Self::load_table(vfs, "producetouchitem") {
+            for r in 0..pti_tab.row_count() {
+                let mut arr: [ProduceChoiceDef; 3] = Default::default();
+                for k in 0..3 {
+                    let base = k * 4;
+                    if base + 3 < pti_tab.col_count() {
+                        arr[k] = ProduceChoiceDef {
+                            label: pti_tab.get_string(r, base, ""),
+                            image_id: pti_tab.get_string(r, base + 1, ""),
+                            item_idx: pti_tab.get_int(r, base + 2, -1),
+                            touch_pos_idx: pti_tab.get_int(r, base + 3, -1),
+                        };
+                    }
+                }
+                db.produce_touch_items.push(arr);
+            }
+        }
         db.load_language_tables(vfs);
         db.ui.resolve_lang_strings(&db.lang_strings);
         if !db.lang_strings.is_empty() {
-            for ch in &mut db.chars {
-                if let Some(k) = ch.name.trim().strip_prefix('@') {
-                    if let Some(v) = db
-                        .lang_strings
+            let resolve_at = |s: &mut String, map: &HashMap<String, String>| {
+                if let Some(k) = s.trim().strip_prefix('@') {
+                    if let Some(v) = map
                         .get(k)
-                        .or_else(|| k.strip_prefix('L').and_then(|s| db.lang_strings.get(s)))
+                        .or_else(|| k.strip_prefix('L').and_then(|sub| map.get(sub)))
                     {
-                        ch.name = v.clone();
+                        *s = v.clone();
                     }
                 }
+            };
+            for ch in &mut db.chars {
+                resolve_at(&mut ch.name, &db.lang_strings);
             }
             for bgm in &mut db.bgms {
-                if let Some(k) = bgm.title.trim().strip_prefix('@') {
-                    if let Some(v) = db
-                        .lang_strings
-                        .get(k)
-                        .or_else(|| k.strip_prefix('L').and_then(|s| db.lang_strings.get(s)))
-                    {
-                        bgm.title = v.clone();
-                    }
-                }
+                resolve_at(&mut bgm.title, &db.lang_strings);
             }
             for post in &mut db.insta_posts {
-                if let Some(k) = post.caption.trim().strip_prefix('@') {
-                    if let Some(v) = db
-                        .lang_strings
-                        .get(k)
-                        .or_else(|| k.strip_prefix('L').and_then(|s| db.lang_strings.get(s)))
-                    {
-                        post.caption = v.clone();
-                    }
+                resolve_at(&mut post.caption, &db.lang_strings);
+            }
+            for pinfo in &mut db.produce_infos {
+                resolve_at(&mut pinfo.title, &db.lang_strings);
+            }
+            for pitem in &mut db.produce_items {
+                resolve_at(&mut pitem.message, &db.lang_strings);
+            }
+            for row in &mut db.produce_select_items {
+                for c in row {
+                    resolve_at(&mut c.label, &db.lang_strings);
+                }
+            }
+            for row in &mut db.produce_touch_items {
+                for c in row {
+                    resolve_at(&mut c.label, &db.lang_strings);
                 }
             }
         }
@@ -619,18 +724,31 @@ impl GameDatabase {
         db
     }
 
-    /// Parse localized `.lngt` files (e.g. `Config.pac/config_button_japanese.lngt`, `Language.pac/nexas_japanese.lngt`)
-    /// so `@LMSG_*` keys resolve cleanly in multi-language NeXAS releases (like Seifuku Kanojo 2.5).
+    /// Parse localized `.lngt` files (`Config.pac/config_button_*.lngt`, `Language.pac/nexas_*.lngt`),
+    /// prioritizing the active `vfs.ui_language()` before falling back to Japanese.
     fn load_language_tables(&mut self, vfs: &NexasVfs) {
         let mut lngt_files = vfs.list_files_with_ext(".lngt");
         if lngt_files.is_empty() {
             return;
         }
-        lngt_files.sort_by(|a, b| {
-            let aj = to_lower_ascii(a).contains("japanese");
-            let bj = to_lower_ascii(b).contains("japanese");
-            bj.cmp(&aj).then_with(|| a.cmp(b))
-        });
+        let ui_lang = vfs.ui_language();
+        let lang_rank = |name: &str| -> u8 {
+            let low = to_lower_ascii(name);
+            let preferred = match ui_lang {
+                LANGUAGE_EN => low.contains("english"),
+                LANGUAGE_CN_CN => low.contains("schinese") || low.contains("chinese"),
+                LANGUAGE_CN_TW => low.contains("tchinese"),
+                _ => low.contains("japanese"),
+            };
+            if preferred {
+                0
+            } else if low.contains("japanese") {
+                1
+            } else {
+                2
+            }
+        };
+        lngt_files.sort_by(|a, b| lang_rank(a).cmp(&lang_rank(b)).then_with(|| a.cmp(b)));
         for fname in lngt_files {
             let Some(nb) = vfs.read_exact(&fname) else {
                 continue;
@@ -940,7 +1058,7 @@ impl GameDatabase {
 }
 
 pub fn inspect_game_folder<P: AsRef<std::path::Path>>(path: P) -> GameFolderInfo {
-    let Ok(vfs) = NexasVfs::open(path, TextEncoding::Auto, None) else {
+    let Ok(vfs) = NexasVfs::open(path, TextEncoding::Auto) else {
         return GameFolderInfo {
             valid: false,
             title: String::new(),
@@ -948,7 +1066,6 @@ pub fn inspect_game_folder<P: AsRef<std::path::Path>>(path: P) -> GameFolderInfo
             screen_height: 0,
             is_utf8: false,
             detected_encoding: TextEncoding::Auto,
-            script_packs: Vec::new(),
             pac_count: 0,
             total_entries: 0,
         };
@@ -962,7 +1079,6 @@ pub fn inspect_game_folder<P: AsRef<std::path::Path>>(path: P) -> GameFolderInfo
             screen_height: 0,
             is_utf8: vfs.uses_u8_format,
             detected_encoding: TextEncoding::Auto,
-            script_packs: vfs.available_script_packs().to_vec(),
             pac_count: vfs.pac_count(),
             total_entries: vfs.entry_count(),
         };
@@ -975,7 +1091,6 @@ pub fn inspect_game_folder<P: AsRef<std::path::Path>>(path: P) -> GameFolderInfo
         screen_height: db.screen_height,
         is_utf8: vfs.uses_u8_format,
         detected_encoding: db.detected_encoding,
-        script_packs: vfs.available_script_packs().to_vec(),
         pac_count: vfs.pac_count(),
         total_entries: vfs.entry_count(),
     }
